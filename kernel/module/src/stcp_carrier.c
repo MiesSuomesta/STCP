@@ -931,6 +931,19 @@ int stcp_carrier_bind(struct stcp_carrier *carrier, u32 address, u16 port)
 	);
 }
 
+__poll_t stcp_carrier_poll(struct stcp_carrier *carrier,
+                           struct file *file, poll_table *wait)
+{
+        if (!carrier || !carrier->socket)
+                return EPOLLERR;
+
+        if (carrier->kind != STCP_CARRIER_TCP || !carrier->listening)
+                return 0;
+
+        /* Register the outer STCP file with the TCP socket wait queue. */
+        return carrier->socket->ops->poll(file, carrier->socket, wait);
+}
+
 int stcp_carrier_listen(struct stcp_carrier *carrier, int backlog)
 {
 	if (!carrier || carrier->parent)

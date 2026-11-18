@@ -1,8 +1,12 @@
 #pragma once
 
 #include <linux/types.h>
+#include <linux/poll.h>
 
 struct stcp_carrier;
+
+__poll_t stcp_carrier_poll(struct stcp_carrier *carrier,
+                           struct file *file, poll_table *wait);
 
 enum stcp_carrier_kind {
 	STCP_CARRIER_TCP = 1,

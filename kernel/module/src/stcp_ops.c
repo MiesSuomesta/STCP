@@ -1146,6 +1146,10 @@ static __poll_t stcp_poll(
 
 	poll_wait(file, &ssk->accept_wq, wait);
 	poll_wait(file, &ssk->recv_wq, wait);
+	if (ssk->carrier &&
+	    stcp_carrier_get_kind(ssk->carrier) == STCP_CARRIER_TCP)
+		mask |= stcp_carrier_poll(ssk->carrier, file, wait);
+
 
 	if (stcp_rust_has_accept(ssk->rust_ctx) > 0)
 		mask |= EPOLLIN | EPOLLRDNORM;

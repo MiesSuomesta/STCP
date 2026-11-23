@@ -85,13 +85,16 @@ install_host() {
         return 1
     }
 
-    if command -v modinfo >/dev/null 2>&1; then
-        vermagic="$(modinfo -F vermagic "$src" 2>/dev/null | awk '{print $1}')"
-        if [[ -n "$vermagic" && "$vermagic" != "$release" ]]; then
-            echo "[FAIL] Kernel mismatch: module=$vermagic running=$release" >&2
-            return 1
-        fi
-    fi
+    [[ -s "$OUT/kernel-host/KERNEL_RELEASE" && "$(<"$OUT/kernel-host/KERNEL_RELEASE")" == "$release" ]] || {
+        echo "[FAIL] Host stage kernel release missing/mismatched" >&2; return 1;
+    }
+    [[ -s "$OUT/kernel-host/ARCH" && "$(<"$OUT/kernel-host/ARCH")" == x86_64 ]] || {
+        echo "[FAIL] Host stage architecture missing/mismatched" >&2; return 1;
+    }
+    (cd "$OUT/kernel-host" && sha256sum -c SHA256SUMS) || {
+        echo "[FAIL] Host staged checksum invalid" >&2; return 1;
+    }
+    python3 "$ROOT/scripts/verify-module.py" "$src" --arch x86_64 --release "$release" || return 1
 
     if ((CHECK_ONLY)); then echo "[OK] Host staged module: $src"; return 0; fi
 
@@ -104,15 +107,12 @@ install_host() {
     "$SUDO" modprobe libcurve25519 || true
     "$SUDO" modprobe libchacha20poly1305 || true
     "$SUDO" install -D -m 0644 "$src" "/lib/modules/$release/extra/stcp.ko"
+    local installed="/lib/modules/$release/extra/stcp.ko"
+    python3 "$ROOT/scripts/verify-module.py" "$installed" --arch x86_64 --release "$release" --sha256 "$(sha256sum "$src" | awk '{print $1}')" || return 1
     "$SUDO" depmod -a "$release"
     "$SUDO" modprobe stcp
+    grep -q '^stcp ' /proc/modules || { echo "[FAIL] stcp not loaded" >&2; return 1; }
     restart_module_users
-
-    local installed="/lib/modules/$release/extra/stcp.ko"
-    if [[ "$(sha256sum "$src" | awk '{print $1}')" != "$(sha256sum "$installed" | awk '{print $1}')" ]]; then
-        echo "[FAIL] Installed host module checksum differs" >&2
-        return 1
-    fi
     echo "[OK] STCP host kernel module installed and loaded"
     pnc_note "STCP host install complete" "STCP module installed and loaded for $release"
 }

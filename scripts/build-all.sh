@@ -118,16 +118,26 @@ run_target() {
 stage_kernel() {
     local name="$1"
     local dst="$OUT/$name"
+    local arch release
+    case "$name" in
+        kernel-host) arch=x86_64; release="$(uname -r)" ;;
+        kernel-rpi) arch=arm64; release="${STCP_STAGE_RPI_RELEASE:?}" ;;
+        *) echo "[FAIL] Unknown kernel stage: $name" >&2; return 1 ;;
+    esac
 
     if [[ ! -s "$KMOD/stcp.ko" ]]; then
         echo "[FAIL] $name: build completed without $KMOD/stcp.ko" >&2
         return 1
     fi
 
+    python3 "$ROOT/scripts/verify-module.py" "$KMOD/stcp.ko" --arch "$arch" --release "$release" || return 1
     mkdir -p "$dst"
+    rm -f "$dst/stcp.ko" "$dst/SHA256SUMS" "$dst/KERNEL_RELEASE" "$dst/ARCH"
     install -m 0644 "$KMOD/stcp.ko" "$dst/stcp.ko" || return 1
-    modinfo "$dst/stcp.ko" > "$dst/modinfo.txt" 2>/dev/null || true
-    sha256sum "$dst/stcp.ko" > "$dst/SHA256SUMS" || return 1
+    python3 "$ROOT/scripts/verify-module.py" "$dst/stcp.ko" --arch "$arch" --release "$release" || return 1
+    (cd "$dst" && sha256sum stcp.ko > SHA256SUMS) || return 1
+    printf '%s\n' "$release" > "$dst/KERNEL_RELEASE"
+    printf '%s\n' "$arch" > "$dst/ARCH"
 }
 
 check_rpi_crypto() {
@@ -330,7 +340,11 @@ ensure_rpi_kernel_tree_healthy() {
 
 build_host() {
     [[ -d "/lib/modules/$(uname -r)/build" ]] || { skip "host: /lib/modules/$(uname -r)/build missing"; return $?; }
-    make -C "$KMOD" LOCALVERSION="$LOCALVERSION" clean >/dev/null || true
+    rm -f "$OUT/kernel-host/stcp.ko" "$OUT/kernel-host/SHA256SUMS" "$OUT/kernel-host/KERNEL_RELEASE" "$OUT/kernel-host/ARCH"
+    make -C "$KMOD" LOCALVERSION="$LOCALVERSION" PLATFORM=host clean >/dev/null || {
+        echo "[FAIL] host: clean failed" >&2; return 1;
+    }
+    rm -f "$KMOD/stcp.ko"
     if ! pnc_run "STCP host module build" make -C "$KMOD" LOCALVERSION="$LOCALVERSION" PLATFORM=host JOBS="$JOBS" module; then
         echo "[FAIL] host: kernel module build failed" >&2
         return 1
@@ -450,13 +464,16 @@ build_rpi() {
     [[ -n "$target_dtb_path" ]] || { echo "[FAIL] rpi: target DTB missing after build: $target_dtb" >&2; return 1; }
 
     echo "[INFO] Building STCP module against Raspberry Pi kernel $krel"
-    LOCALVERSION="${LOCALVERSION}" \
-       make -C "$KMOD" clean >/dev/null || true
+    make -C "$KMOD" LOCALVERSION="$LOCALVERSION" PLATFORM=rpi KDIR="$kdir" CROSS_COMPILE="$cross" clean >/dev/null || {
+        echo "[FAIL] rpi: clean failed" >&2; return 1;
+    }
+    rm -f "$KMOD/stcp.ko"
     if ! pnc_run "STCPv2/Raspberry Pi STCP module build" make -C "$KMOD" LOCALVERSION="$LOCALVERSION" PLATFORM=rpi KDIR="$kdir" CROSS_COMPILE="$cross" JOBS="$JOBS" module; then
         echo "[FAIL] rpi: STCP kernel module build failed" >&2
         return 1
     fi
     [[ -s "$KMOD/stcp.ko" ]] || { echo "[FAIL] rpi: stcp.ko missing after build" >&2; return 1; }
+    python3 "$ROOT/scripts/verify-module.py" "$KMOD/stcp.ko" --arch arm64 --release "$krel" || return 1
 
     vermagic="$(modinfo -F vermagic "$KMOD/stcp.ko" 2>/dev/null | awk '{print $1}' || true)"
     if [[ -n "$vermagic" && "$vermagic" != "$krel" ]]; then

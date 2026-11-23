@@ -1847,6 +1847,7 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
             drop(inner);
             // Retries are exhausted: make the terminal timeout visible to
             // recv/poll and wake existing waiters, without allocating.
+            crate::carrier::debug_event(9111, ctx, 0, 0);
             fail_rx_error(ctx, -110);
             return Err(StcpError::Kernel(-110));
         }
@@ -1892,7 +1893,7 @@ fn check_rx_deadline(ctx: &StcpContext) -> Result<(), StcpError> {
             crate::rx_policy::now_ms().saturating_sub(start) >= crate::rx_policy::PARTIAL_FRAME_TIMEOUT_MS
         ).unwrap_or(false)
     };
-    if expired { fail_rx_error(ctx, -110); return Err(StcpError::Kernel(-110)); }
+    if expired { crate::carrier::debug_event(9112, ctx, 0, 0); fail_rx_error(ctx, -110); return Err(StcpError::Kernel(-110)); }
     Ok(())
 }
 
@@ -1940,6 +1941,7 @@ pub(crate) fn rx_allowance(ctx: &StcpContext, maximum: usize) -> Result<usize, S
 pub(crate) fn fail_rx_budget(ctx: &StcpContext) { fail_rx_error(ctx, -105); }
 
 fn fail_rx_error(ctx: &StcpContext, error: i32) {
+    let mut first_error = false;
     let (owner, endpoint) = {
         let mut inner = ctx.inner.lock();
         inner.state = SocketState::Error;
@@ -1948,7 +1950,7 @@ fn fail_rx_error(ctx: &StcpContext, error: i32) {
         inner.crypto.invalidate();
         inner.pending_frames.clear();
         inner.out_of_order_frames.clear();
-        if inner.rx_terminal_errno == 0 { inner.rx_terminal_errno = error; }
+        if inner.rx_terminal_errno == 0 { inner.rx_terminal_errno = error; first_error = true; }
         inner.rx_paused = false;
         inner.rx_partial_started_ms = None;
         inner.rx_app_data.clear();
@@ -1961,6 +1963,7 @@ fn fail_rx_error(ctx: &StcpContext, error: i32) {
     if let Some((shared, side)) = endpoint {
         incoming_queue(&shared, side).lock().clear();
     }
+    if first_error { crate::carrier::debug_event(9110, ctx, error as usize, 0); }
     ctx.parser_pending.store(false, Ordering::Release);
     wake_recv(owner);
 }

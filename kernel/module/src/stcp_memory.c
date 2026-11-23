@@ -71,9 +71,12 @@ void stcp_kernel_debug_event(u32 event, unsigned long ctx,
 	case 9101: name = "RX-EPROTO-PARSER"; break;
 	case 9102: name = "RX-EPROTO-TERMINAL"; break;
 	case 9103: name = "RX-EPROTO-STORED"; break;
+	case 9110: name = "RX-TERMINAL-FIRST"; break;
+	case 9111: name = "RETX-EXHAUSTED"; break;
+	case 9112: name = "RX-PARTIAL-TIMEOUT"; break;
 	default: return;
 	}
-	if (READ_ONCE(stcp_verbose_debug) || (event >= 9101 && event <= 9103))
+	if (READ_ONCE(stcp_verbose_debug) || (event >= 9101 && event <= 9112))
 	pr_err("stcp-demux: %s event=%u ctx=%px arg0=%#lx arg1=%#lx pid=%d comm=%s\n",
 	       name, event, (void *)ctx, arg0, arg1, current->pid, current->comm);
 	if (READ_ONCE(stcp_verbose_debug) && event == 223)

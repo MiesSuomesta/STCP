@@ -68,9 +68,12 @@ void stcp_kernel_debug_event(u32 event, unsigned long ctx,
 	case 311: name = "RX-QUEUE-PUSHED"; break;
 	case 312: name = "RX-PROGRESS-ENTER"; break;
 	case 313: name = "RX-PROGRESS-EXIT"; break;
+	case 9101: name = "RX-EPROTO-PARSER"; break;
+	case 9102: name = "RX-EPROTO-TERMINAL"; break;
+	case 9103: name = "RX-EPROTO-STORED"; break;
 	default: return;
 	}
-	if (READ_ONCE(stcp_verbose_debug))
+	if (READ_ONCE(stcp_verbose_debug) || (event >= 9101 && event <= 9103))
 	pr_err("stcp-demux: %s event=%u ctx=%px arg0=%#lx arg1=%#lx pid=%d comm=%s\n",
 	       name, event, (void *)ctx, arg0, arg1, current->pid, current->comm);
 	if (READ_ONCE(stcp_verbose_debug) && event == 223)

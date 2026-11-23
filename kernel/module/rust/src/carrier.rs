@@ -139,7 +139,7 @@ fn queue_to_context(ctx: &StcpContext, bytes: &[u8]) -> c_int {
     debug_event(310, ctx, bytes.len(), 0);
     let (shared, side, owner) = {
         let inner = ctx.inner.lock();
-        if inner.state == SocketState::Error || inner.state == SocketState::Closed { return if inner.rx_terminal_errno != 0 { inner.rx_terminal_errno } else { -107 }; }
+        if inner.state == SocketState::Error || inner.state == SocketState::Closed { if inner.rx_terminal_errno == -71 { debug_event(9103, ctx, inner.state as usize, bytes.len()); } return if inner.rx_terminal_errno != 0 { inner.rx_terminal_errno } else { -107 }; }
         let Some(endpoint) = &inner.connection else {
             return -107;
         };

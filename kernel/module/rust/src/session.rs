@@ -1988,6 +1988,7 @@ fn finish_handshake_result<T>(ctx: &StcpContext, result: Result<T, StcpError>) -
 fn protocol_error<T>(ctx: &StcpContext) -> Result<T, StcpError> {
     // Publish the errno and readiness before waking blocked receivers.
     // State::Error alone does not satisfy the C recv wait predicate.
+    crate::carrier::debug_event(9102, ctx, 0, 0);
     fail_rx_error(ctx, StcpError::Protocol.errno());
     Err(StcpError::Protocol)
 }
@@ -2130,6 +2131,10 @@ pub(crate) fn progress_receive(ctx: &StcpContext) -> Result<bool, StcpError> {
             if result.is_err() || !ctx.parser_pending.swap(false, Ordering::AcqRel) {
                 break;
             }
+        }
+        if matches!(result, Err(StcpError::Protocol)) {
+            let inner = ctx.inner.lock();
+            crate::carrier::debug_event(9101, ctx, inner.state as usize, inner.expected_rx_sequence as usize);
         }
         // Publish terminal budget failure while parser ownership still
         // excludes a new committer, then release ownership for handoff.

@@ -1798,6 +1798,8 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
         let mut inner = ctx.inner.lock();
         let mut retransmitted_count = 0u64;
         let mut timed_out = false;
+        let mut timed_out_sequence = 0u64;
+        let mut timed_out_retries = 0u8;
 
         for pending in &mut inner.pending_frames {
             pending.age_ticks = pending.age_ticks.saturating_add(1);
@@ -1807,6 +1809,8 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
             }
 
             if pending.retries >= STCP_MAX_RETRIES {
+                timed_out_sequence = pending.sequence;
+                timed_out_retries = pending.retries;
                 timed_out = true;
                 break;
             }
@@ -1847,7 +1851,7 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
             drop(inner);
             // Retries are exhausted: make the terminal timeout visible to
             // recv/poll and wake existing waiters, without allocating.
-            crate::carrier::debug_event(9111, ctx, 0, 0);
+            crate::carrier::debug_event(9111, ctx, timed_out_sequence as usize, timed_out_retries as usize);
             fail_rx_error(ctx, -110);
             return Err(StcpError::Kernel(-110));
         }

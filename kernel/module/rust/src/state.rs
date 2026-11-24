@@ -212,8 +212,8 @@ pub struct EndpointConnection {
 pub struct PendingFrame {
     pub sequence: u64,
     pub bytes: SharedFrame,
-    pub age_ticks: u32,
-    pub rto_ticks: u32,
+    pub last_sent_ms: u64,
+    pub rto_ms: u32,
     pub retries: u8,
     pub retransmitted: bool,
 }

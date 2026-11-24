@@ -149,15 +149,10 @@ const STCP_SEND_WINDOW: usize = 8;
 const STCP_ACK_EVERY_FRAMES: u8 = 4;
 
 const STCP_MAX_RETRANSMIT_PER_TICK: usize = 4;
-const STCP_TICK_MS: u32 = 20;
 const STCP_INITIAL_RTO_MS: u32 = 60;
 const STCP_MIN_RTO_MS: u32 = 20;
 const STCP_MAX_RTO_MS: u32 = 3_000;
 const STCP_MAX_RETRIES: u8 = 8;
-
-fn ms_to_ticks(ms: u32) -> u32 {
-    ms.saturating_add(STCP_TICK_MS - 1) / STCP_TICK_MS
-}
 
 fn clamp_rto(ms: u32) -> u32 {
     ms.clamp(STCP_MIN_RTO_MS, STCP_MAX_RTO_MS)
@@ -1155,12 +1150,12 @@ pub fn send(
                 }
                 inner.tx_nonce = next_nonce;
                 inner.tx_sequence = next_sequence;
-                let rto_ticks = ms_to_ticks(inner.rto_ms.max(STCP_INITIAL_RTO_MS));
+                let rto_ms = inner.rto_ms.max(STCP_INITIAL_RTO_MS);
                 inner.pending_frames.push_back(PendingFrame {
                     sequence,
                     bytes: frame.clone(),
-                    age_ticks: 0,
-                    rto_ticks,
+                    last_sent_ms: crate::rx_policy::now_ms(),
+                    rto_ms,
                     retries: 0,
                     retransmitted: false,
                 });
@@ -1668,9 +1663,9 @@ fn update_acknowledgment(
              * that has been retransmitted because the ACK is ambiguous.
              */
             if !frame.retransmitted {
-                let sample_ms = frame.age_ticks
-                    .max(1)
-                    .saturating_mul(STCP_TICK_MS);
+                let sample_ms = crate::rx_policy::now_ms()
+                    .saturating_sub(frame.last_sent_ms)
+                    .clamp(1, u32::MAX as u64) as u32;
                 update_rtt_estimator(&mut inner, sample_ms);
             }
 
@@ -1801,10 +1796,12 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
         let mut timed_out_sequence = 0u64;
         let mut timed_out_retries = 0u8;
 
-        for pending in &mut inner.pending_frames {
-            pending.age_ticks = pending.age_ticks.saturating_add(1);
+        let now_ms = crate::rx_policy::now_ms();
 
-            if pending.age_ticks < pending.rto_ticks {
+        for pending in &mut inner.pending_frames {
+            let elapsed_ms = now_ms.saturating_sub(pending.last_sent_ms);
+
+            if elapsed_ms < u64::from(pending.rto_ms) {
                 continue;
             }
 
@@ -1822,7 +1819,7 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
                 continue;
             }
 
-            pending.age_ticks = 0;
+            pending.last_sent_ms = now_ms;
             pending.retries = pending.retries.saturating_add(1);
             pending.retransmitted = true;
 
@@ -1830,9 +1827,9 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
              * Exponential backoff is per frame. Clamp at the global
              * maximum RTO so a dead peer eventually fails predictably.
              */
-            pending.rto_ticks = pending.rto_ticks
+            pending.rto_ms = pending.rto_ms
                 .saturating_mul(2)
-                .min(ms_to_ticks(STCP_MAX_RTO_MS))
+                .min(STCP_MAX_RTO_MS)
                 .max(1);
 
             retransmitted_count = retransmitted_count.saturating_add(1);

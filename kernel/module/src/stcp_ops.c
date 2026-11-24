@@ -777,25 +777,9 @@ static int stcp_accept(
 		if (ret)
 			return ret;
 
-		if (stcp_rust_has_accept(listener->rust_ctx) <= 0 &&
-		    !(flags & O_NONBLOCK)) {
-			/* Match stcp_kernel_wake_accept() interruptible wakeups. */
-			ret = wait_event_interruptible_timeout(
-				listener->accept_wq,
-				stcp_rust_has_accept(listener->rust_ctx) > 0,
-				msecs_to_jiffies(100)
-			);
-			if (ret < 0) {
-				stcp_carrier_destroy(accepted_carrier);
-				return ret;
-			}
-		}
-
-		ret = stcp_rust_accept(listener->rust_ctx, &accepted_ctx, O_NONBLOCK);
-		pr_emerg("stcp-xconnect: A04 rust-accept ret=%d accepted_ctx=%px accepted_carrier=%px\n",
-			ret, accepted_ctx, accepted_carrier);
-		if (ret == -EAGAIN) {
-			ret = stcp_carrier_get_endpoints(
+		/* Carrier-backed TCP always owns an independent Rust child. */
+        {
+            ret = stcp_carrier_get_endpoints(
 				accepted_carrier,
 				&local_addr, &local_port,
 				&peer_addr, &peer_port
@@ -824,9 +808,6 @@ static int stcp_accept(
 				"stcp: external TCP child created listener_ctx=%px child_ctx=%px\n",
 				listener->rust_ctx, accepted_ctx
 			);
-		} else if (ret) {
-			stcp_carrier_destroy(accepted_carrier);
-			return ret;
 		}
 	}
 

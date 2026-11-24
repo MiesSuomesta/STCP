@@ -149,7 +149,7 @@ const STCP_SEND_WINDOW: usize = 8;
 const STCP_ACK_EVERY_FRAMES: u8 = 4;
 
 const STCP_MAX_RETRANSMIT_PER_TICK: usize = 4;
-const STCP_INITIAL_RTO_MS: u32 = 60;
+const STCP_INITIAL_RTO_MS: u32 = 1_000;
 const STCP_MIN_RTO_MS: u32 = 20;
 const STCP_MAX_RTO_MS: u32 = 3_000;
 const STCP_MAX_RETRIES: u8 = 8;

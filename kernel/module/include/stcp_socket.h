@@ -31,6 +31,12 @@ struct stcp_sock {
 	atomic_t recv_callbacks;
 	wait_queue_head_t recv_drain_wq;
 
+	/* Interrupted connect state. */
+	struct mutex connect_lock;
+	u32 connect_address;
+	u16 connect_port;
+	unsigned long connect_deadline;
+	int connect_error;
 	struct mutex tx_lock;
 	struct mutex rx_lock;
 	u8 *tx_buffer;

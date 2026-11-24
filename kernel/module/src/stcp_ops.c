@@ -479,6 +479,9 @@ static int stcp_connect(
 {
 	struct sockaddr_in *sin;
 	struct stcp_sock *ssk;
+	unsigned long now, remaining;
+	u32 address;
+	u16 port;
 	int ret;
 
 	if (!sock || !sock->sk || !addr)
@@ -491,9 +494,45 @@ static int stcp_connect(
 	if (sin->sin_family != AF_INET)
 		return -EAFNOSUPPORT;
 
+	address = (__force u32)sin->sin_addr.s_addr;
+	port = (__force u16)sin->sin_port;
 	ssk = stcp_sk(sock->sk);
-	if (!ssk->rust_ctx || !ssk->carrier)
-		return -EINVAL;
+
+	ret = mutex_lock_interruptible(&ssk->connect_lock);
+	if (ret)
+		return -ERESTARTSYS;
+
+	if (!ssk->rust_ctx || !ssk->carrier) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (ssk->connect_error) {
+		ret = ssk->connect_error;
+		goto out;
+	}
+
+	if (sock->state == SS_CONNECTED) {
+		ret = -EISCONN;
+		goto out;
+	}
+
+	if (sock->state == SS_CONNECTING) {
+		if (ssk->connect_address != address ||
+		    ssk->connect_port != port) {
+			ret = -EALREADY;
+			goto out;
+		}
+
+		pr_info("stcp: connect resume ctx=%px\n",
+			ssk->rust_ctx);
+		goto wait_ready;
+	}
+
+	if (sock->state != SS_UNCONNECTED) {
+		ret = -EINVAL;
+		goto out;
+	}
 
 	pr_emerg("stcp-xconnect: C01 carrier-connect-enter sk=%px ctx=%px carrier=%px addr=%pI4 port=%u flags=0x%x pid=%d comm=%s\n",
 		sock->sk, ssk->rust_ctx, ssk->carrier, &sin->sin_addr.s_addr,
@@ -509,7 +548,12 @@ static int stcp_connect(
 	pr_emerg("stcp-xconnect: C02 carrier-connect-exit sk=%px ctx=%px carrier=%px ret=%d\n",
 		sock->sk, ssk->rust_ctx, ssk->carrier, ret);
 	if (ret)
-		return ret;
+		goto out;
+
+	ssk->connect_address = address;
+	ssk->connect_port = port;
+	sock->state = SS_CONNECTING;
+
 
 	pr_info("stcp: connect enter sk=%px ctx=%px carrier=%px flags=0x%x\n",
 		sock->sk, ssk->rust_ctx, ssk->carrier, flags);
@@ -526,7 +570,7 @@ static int stcp_connect(
 	pr_emerg("stcp-xconnect: C03 rust-connect-exit sk=%px ctx=%px carrier=%px ret=%d\n",
 		sock->sk, ssk->rust_ctx, ssk->carrier, ret);
 	if (ret)
-		return ret;
+		goto failed;
 
 	/*
 	 * The receiver must be running before the handshake can emit frames.
@@ -540,7 +584,7 @@ static int stcp_connect(
 	pr_emerg("stcp-xconnect: C05 rx-start-exit ctx=%px carrier=%px ret=%d\n",
 		ssk->rust_ctx, ssk->carrier, ret);
 	if (ret)
-		return ret;
+		goto failed;
 
 	pr_emerg("stcp-xconnect: C06 handshake-start-enter ctx=%px carrier=%px\n",
 		ssk->rust_ctx, ssk->carrier);
@@ -549,7 +593,7 @@ static int stcp_connect(
 		ssk->rust_ctx, ssk->carrier, ret);
 	if (ret) {
 		stcp_carrier_shutdown(ssk->carrier, SHUT_RDWR);
-		return ret;
+		goto failed;
 	}
 
 	/*
@@ -565,53 +609,82 @@ static int stcp_connect(
 	pr_emerg("stcp-xconnect: C08 retx-start-enter ctx=%px carrier=%px\n",
 		ssk->rust_ctx, ssk->carrier);
 	stcp_start_retransmit_work(ssk);
-	pr_emerg("stcp-xconnect: C09 wait-ready-enter ctx=%px carrier=%px\n",
-		ssk->rust_ctx, ssk->carrier);
 
-	if (stcp_rust_is_connected(ssk->rust_ctx) > 0) {
-		sock->state = SS_CONNECTED;
-		pr_info("stcp: connect ready immediately ctx=%px\n", ssk->rust_ctx);
-		return 0;
+	ssk->connect_deadline = jiffies +
+		msecs_to_jiffies(STCP_CONNECT_TIMEOUT_MS);
+
+	if (flags & O_NONBLOCK) {
+		ret = stcp_carrier_last_error(ssk->carrier);
+		if (ret)
+			goto failed;
+
+		if (stcp_rust_is_connected(ssk->rust_ctx) > 0)
+			goto connected;
+
+		ret = -EINPROGRESS;
+		goto out;
+	}
+
+wait_ready:
+	ret = stcp_carrier_last_error(ssk->carrier);
+	if (ret)
+		goto failed;
+
+	if (stcp_rust_is_connected(ssk->rust_ctx) > 0)
+		goto connected;
+
+	now = jiffies;
+	if (time_after_eq(now, ssk->connect_deadline)) {
+		ret = -ETIMEDOUT;
+		goto failed;
 	}
 
 	if (flags & O_NONBLOCK) {
-		sock->state = SS_CONNECTING;
-		pr_info("stcp: connect in progress ctx=%px\n", ssk->rust_ctx);
-		return -EINPROGRESS;
+		ret = -EALREADY;
+		goto out;
 	}
 
-	pr_emerg("stcp-xconnect: C10 wait-event-enter ctx=%px carrier=%px timeout_ms=%u\n",
-		ssk->rust_ctx, ssk->carrier, STCP_CONNECT_TIMEOUT_MS);
+	remaining = ssk->connect_deadline - now;
+
 	ret = wait_event_interruptible_timeout(
 		ssk->recv_wq,
 		stcp_rust_is_connected(ssk->rust_ctx) > 0 ||
 		stcp_carrier_last_error(ssk->carrier) != 0,
-		msecs_to_jiffies(STCP_CONNECT_TIMEOUT_MS)
+		remaining
 	);
-	pr_emerg("stcp-xconnect: C11 wait-event-exit ctx=%px carrier=%px ret=%d terminal=%d\n",
-		ssk->rust_ctx, ssk->carrier, ret,
-		stcp_carrier_last_error(ssk->carrier));
+
 	if (ret < 0) {
 		pr_info("stcp: connect interrupted ctx=%px ret=%d\n",
 			ssk->rust_ctx, ret);
-		return ret;
-	}
-	if (stcp_carrier_last_error(ssk->carrier) != 0) {
-		int carrier_error = stcp_carrier_last_error(ssk->carrier);
-
-		pr_info("stcp: connect carrier failed ctx=%px error=%d\n",
-			ssk->rust_ctx, carrier_error);
-		return carrier_error;
-	}
-	if (ret == 0) {
-		pr_info("stcp: connect handshake timeout ctx=%px\n", ssk->rust_ctx);
-		stcp_carrier_shutdown(ssk->carrier, SHUT_RDWR);
-		return -ETIMEDOUT;
+		goto out;
 	}
 
+	ret = stcp_carrier_last_error(ssk->carrier);
+	if (ret)
+		goto failed;
+
+	if (stcp_rust_is_connected(ssk->rust_ctx) <= 0) {
+		ret = -ETIMEDOUT;
+		goto failed;
+	}
+
+connected:
 	sock->state = SS_CONNECTED;
-	pr_info("stcp: connect handshake complete ctx=%px\n", ssk->rust_ctx);
-	return 0;
+	pr_info("stcp: connect handshake complete ctx=%px\n",
+		ssk->rust_ctx);
+	ret = 0;
+	goto out;
+
+failed:
+	ssk->connect_error = ret;
+	sock->state = SS_DISCONNECTING;
+	stcp_carrier_shutdown(ssk->carrier, SHUT_RDWR);
+	pr_info("stcp: connect failed ctx=%px ret=%d\n",
+		ssk->rust_ctx, ret);
+
+out:
+	mutex_unlock(&ssk->connect_lock);
+	return ret;
 }
 
 static void stcp_accept_cleanup_child(

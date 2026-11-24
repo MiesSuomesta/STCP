@@ -271,6 +271,11 @@ static int stcp_create(
 	init_waitqueue_head(&ssk->recv_drain_wq);
 	pr_err("stcp-lifetime: SOCK-CREATE id=%llu ssk=%px sk=%px sock=%px pid=%d comm=%s\n",
 	       ssk->lifetime_id, ssk, sk, sock, current->pid, current->comm);
+	mutex_init(&ssk->connect_lock);
+	ssk->connect_address = 0;
+	ssk->connect_port = 0;
+	ssk->connect_deadline = 0;
+	ssk->connect_error = 0;
 	mutex_init(&ssk->tx_lock);
 	mutex_init(&ssk->rx_lock);
 	ssk->tx_buffer = NULL;
@@ -382,6 +387,11 @@ struct sock *stcp_alloc_child_sock(
 	init_waitqueue_head(&ssk->recv_drain_wq);
 	pr_err("stcp-lifetime: CHILD-CREATE id=%llu ssk=%px sk=%px sock=%px pid=%d comm=%s\n",
 	       ssk->lifetime_id, ssk, newsk, newsock, current->pid, current->comm);
+	mutex_init(&ssk->connect_lock);
+	ssk->connect_address = 0;
+	ssk->connect_port = 0;
+	ssk->connect_deadline = 0;
+	ssk->connect_error = 0;
 	mutex_init(&ssk->tx_lock);
 	mutex_init(&ssk->rx_lock);
 	ssk->tx_buffer = NULL;

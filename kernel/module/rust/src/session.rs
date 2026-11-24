@@ -151,7 +151,7 @@ const STCP_ACK_EVERY_FRAMES: u8 = 4;
 const STCP_MAX_RETRANSMIT_PER_TICK: usize = 4;
 const STCP_INITIAL_RTO_MS: u32 = 1_000;
 const STCP_MIN_RTO_MS: u32 = 20;
-const STCP_MAX_RTO_MS: u32 = 3_000;
+const STCP_MAX_RTO_MS: u32 = 30_000;
 const STCP_MAX_RETRIES: u8 = 8;
 
 fn clamp_rto(ms: u32) -> u32 {

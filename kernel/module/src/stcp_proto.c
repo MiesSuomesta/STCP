@@ -65,6 +65,7 @@ static void stcp_retransmit_workfn(struct work_struct *work)
 	void *rust_ctx;
 	int active;
 	bool requeued = false;
+	int tick_rc;
 
 	ssk = container_of(
 		to_delayed_work(work),
@@ -97,7 +98,11 @@ static void stcp_retransmit_workfn(struct work_struct *work)
 		goto out;
 	}
 
-	if (stcp_rust_tick(rust_ctx) > 0 &&
+	tick_rc = stcp_rust_tick(rust_ctx);
+	if (tick_rc < 0)
+		pr_warn_ratelimited("STCP_RETX_TICK_ERROR rc=%d\n", tick_rc);
+
+	if ((tick_rc > 0 || tick_rc == -EAGAIN || tick_rc == -ENOMEM) &&
 	    READ_ONCE(ssk->retransmit_work_started) &&
 	    !READ_ONCE(ssk->teardown_started) &&
 	    READ_ONCE(ssk->rust_ctx) == rust_ctx) {

@@ -381,3 +381,111 @@ int stcp_kernel_aes256_gcm_decrypt_in_place(
 			cipher, cipher_len, cipher,
 			cipher_len - STCP_AEAD_TAG_LEN);
 }
+
+/* A prepared key is read-only after construction.  The caller owns its
+ * lifetime; concurrent encrypt/decrypt operations use independent stack
+ * message state inside the kernel AES-GCM implementation.
+ */
+struct stcp_prepared_gcm {
+	struct stcp_gcm_key key;
+};
+
+struct stcp_prepared_gcm *stcp_prepared_gcm_create(
+	const u8 key[STCP_AEAD_KEY_LEN])
+{
+	struct stcp_prepared_gcm *ctx;
+	int rc;
+
+	if (!key)
+		return NULL;
+	/* Must be called in a sleepable context, never under a spinlock. */
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return NULL;
+	rc = stcp_gcm_prepare(&ctx->key, key, STCP_AEAD_KEY_LEN,
+			      STCP_AEAD_TAG_LEN);
+	if (rc) {
+		memzero_explicit(ctx, sizeof(*ctx));
+		kfree(ctx);
+		return NULL;
+	}
+	return ctx;
+}
+
+void stcp_prepared_gcm_destroy(struct stcp_prepared_gcm *ctx)
+{
+	if (!ctx)
+		return;
+	memzero_explicit(ctx, sizeof(*ctx));
+	kfree(ctx);
+}
+
+int stcp_prepared_gcm_encrypt(const struct stcp_prepared_gcm *ctx,
+	u64 nonce, const u8 *aad, size_t aad_len,
+	const u8 *plain, size_t plain_len, u8 *out, size_t out_len)
+{
+	u8 iv[12];
+
+	if (!ctx || !out || (plain_len && !plain) || (aad_len && !aad))
+		return -EINVAL;
+	if (plain_len > SIZE_MAX - STCP_AEAD_TAG_LEN)
+		return -EOVERFLOW;
+	if (out_len < plain_len + STCP_AEAD_TAG_LEN)
+		return -ENOSPC;
+#if !STCP_NEW_AES_GCM
+	if (plain_len > INT_MAX || aad_len > INT_MAX)
+		return -EOVERFLOW;
+#endif
+	stcp_aes_gcm_nonce(iv, nonce);
+#if STCP_NEW_AES_GCM
+	aes_gcm_encrypt(out, plain, plain_len, out + plain_len,
+			aad, aad_len, iv, &ctx->key);
+#else
+	aesgcm_encrypt(&ctx->key, out, plain, plain_len, aad, aad_len,
+		       iv, out + plain_len);
+#endif
+	return 0;
+}
+
+int stcp_prepared_gcm_decrypt(const struct stcp_prepared_gcm *ctx,
+	u64 nonce, const u8 *aad, size_t aad_len,
+	const u8 *cipher, size_t cipher_len, u8 *out, size_t out_len)
+{
+	size_t plain_len;
+	u8 iv[12];
+	int rc;
+
+	if (!ctx || !cipher || !out || (aad_len && !aad))
+		return -EINVAL;
+	if (cipher_len < STCP_AEAD_TAG_LEN)
+		return -EBADMSG;
+	plain_len = cipher_len - STCP_AEAD_TAG_LEN;
+	if (out_len < plain_len)
+		return -ENOSPC;
+#if !STCP_NEW_AES_GCM
+	if (plain_len > INT_MAX || aad_len > INT_MAX)
+		return -EOVERFLOW;
+#endif
+	stcp_aes_gcm_nonce(iv, nonce);
+#if STCP_NEW_AES_GCM
+	rc = aes_gcm_decrypt(out, cipher, plain_len, cipher + plain_len,
+			     aad, aad_len, iv, &ctx->key);
+#else
+	rc = aesgcm_decrypt(&ctx->key, out, cipher, plain_len, aad, aad_len,
+			    iv, cipher + plain_len) ? 0 : -EBADMSG;
+#endif
+	if (rc && plain_len)
+		memzero_explicit(out, plain_len);
+	return rc;
+}
+
+int stcp_prepared_gcm_decrypt_in_place(const struct stcp_prepared_gcm *ctx,
+	u64 nonce, const u8 *aad, size_t aad_len,
+	u8 *cipher, size_t cipher_len)
+{
+	if (cipher_len < STCP_AEAD_TAG_LEN)
+		return -EBADMSG;
+	return stcp_prepared_gcm_decrypt(ctx, nonce, aad, aad_len,
+			cipher, cipher_len, cipher,
+			cipher_len - STCP_AEAD_TAG_LEN);
+}

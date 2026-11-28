@@ -1,4 +1,5 @@
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
+use core::ffi::c_void;
 use core::ffi::c_int;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::error::StcpError;
@@ -43,6 +44,10 @@ unsafe extern "C" {
  fn stcp_kernel_aes256_gcm_encrypt(key:*const u8,nonce:u64,aad:*const u8,aad_len:usize,plain:*const u8,plain_len:usize,out:*mut u8,out_len:usize)->c_int;
  fn stcp_kernel_aes256_gcm_decrypt(key:*const u8,nonce:u64,aad:*const u8,aad_len:usize,cipher:*const u8,cipher_len:usize,out:*mut u8,out_len:usize)->c_int;
  fn stcp_kernel_aes256_gcm_decrypt_in_place(key:*const u8,nonce:u64,aad:*const u8,aad_len:usize,cipher:*mut u8,cipher_len:usize)->c_int;
+ fn stcp_prepared_gcm_create(key:*const u8)->*mut c_void;
+ fn stcp_prepared_gcm_destroy(ctx:*mut c_void);
+ fn stcp_prepared_gcm_encrypt(ctx:*const c_void,nonce:u64,aad:*const u8,aad_len:usize,plain:*const u8,plain_len:usize,out:*mut u8,out_len:usize)->c_int;
+ fn stcp_prepared_gcm_decrypt_in_place(ctx:*const c_void,nonce:u64,aad:*const u8,aad_len:usize,cipher:*mut u8,cipher_len:usize)->c_int;
 }
 // Explicitly clear temporary key material, including on error paths.
 // Volatile writes prevent the compiler from eliding these stores.
@@ -52,10 +57,56 @@ fn wipe_secret<const N: usize>(secret: &mut [u8; N]) {
  core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-#[derive(Clone)] pub struct CryptoContext{secret_key:[u8;32],public_key:[u8;32],tx_key:Option<[u8;32]>,rx_key:Option<[u8;32]>,tx_control_key:Option<[u8;32]>,rx_control_key:Option<[u8;32]>}
+// The C handles are immutable after creation. Each AEAD operation uses its own
+// stack-local message state; Arc keeps the key schedules alive during TX/RX.
+pub(crate) struct PreparedDataKeys { tx: *mut c_void, rx: *mut c_void }
+// SAFETY: stcp_prepared_gcm_{encrypt,decrypt_in_place} only read the prepared
+// key schedule. No mutable state is shared between operations.
+unsafe impl Send for PreparedDataKeys {}
+unsafe impl Sync for PreparedDataKeys {}
+impl PreparedDataKeys {
+ fn new(tx: &[u8;32], rx: &[u8;32]) -> Result<Arc<Self>, StcpError> {
+  let tx_handle = unsafe { stcp_prepared_gcm_create(tx.as_ptr()) };
+  if tx_handle.is_null() { return Err(StcpError::NoMem); }
+  let rx_handle = unsafe { stcp_prepared_gcm_create(rx.as_ptr()) };
+  if rx_handle.is_null() {
+   unsafe { stcp_prepared_gcm_destroy(tx_handle); }
+   return Err(StcpError::NoMem);
+  }
+  Ok(Arc::new(Self { tx: tx_handle, rx: rx_handle }))
+ }
+ pub(crate) fn encrypt_into(&self,nonce:u64,aad:&[u8],plain:&[u8],out:&mut[u8])->Result<usize,StcpError>{
+  let required=plain.len().checked_add(AES_GCM_TAG_LEN).ok_or(StcpError::NoMem)?;
+  if out.len()<required{return Err(StcpError::NoMem);}
+  let r=unsafe{stcp_prepared_gcm_encrypt(self.tx,nonce,nc(aad),aad.len(),nc(plain),plain.len(),out.as_mut_ptr(),out.len())};
+  if r!=0{out[..required].fill(0);return Err(StcpError::Crypto);}
+  Ok(required)
+ }
+ pub(crate) fn decrypt_in_place(&self,nonce:u64,aad:&[u8],cipher_and_tag:&mut[u8])->Result<usize,StcpError>{
+  if cipher_and_tag.len()<AES_GCM_TAG_LEN{return Err(StcpError::Crypto);}
+  let required=cipher_and_tag.len()-AES_GCM_TAG_LEN;
+  let r=unsafe{stcp_prepared_gcm_decrypt_in_place(self.rx,nonce,nc(aad),aad.len(),cipher_and_tag.as_mut_ptr(),cipher_and_tag.len())};
+  if r!=0{cipher_and_tag[..required].fill(0);return Err(StcpError::Crypto);}
+  Ok(required)
+ }
+}
+impl Drop for PreparedDataKeys {
+ fn drop(&mut self) {
+  unsafe { stcp_prepared_gcm_destroy(self.tx); stcp_prepared_gcm_destroy(self.rx); }
+ }
+}
+#[derive(Clone)] pub struct CryptoContext{secret_key:[u8;32],public_key:[u8;32],tx_key:Option<[u8;32]>,rx_key:Option<[u8;32]>,tx_control_key:Option<[u8;32]>,rx_control_key:Option<[u8;32]>,prepared_data:Option<Arc<PreparedDataKeys>>}
 impl CryptoContext{
- pub fn new()->Result<Self,StcpError>{let mut secret=[0;32];let mut pub32=[0;32];let r=unsafe{stcp_kernel_x25519_keypair(secret.as_mut_ptr(),pub32.as_mut_ptr())};if r!=0{wipe_secret(&mut secret);pub32.fill(0);return Err(StcpError::Crypto);}let public=pub32;Ok(Self{secret_key:secret,public_key:public,tx_key:None,rx_key:None,tx_control_key:None,rx_control_key:None})}
+ pub fn new()->Result<Self,StcpError>{let mut secret=[0;32];let mut pub32=[0;32];let r=unsafe{stcp_kernel_x25519_keypair(secret.as_mut_ptr(),pub32.as_mut_ptr())};if r!=0{wipe_secret(&mut secret);pub32.fill(0);return Err(StcpError::Crypto);}let public=pub32;Ok(Self{secret_key:secret,public_key:public,tx_key:None,rx_key:None,tx_control_key:None,rx_control_key:None,prepared_data:None})}
+ // Call detach_prepared() before invalidate() when holding a spinlock.
+ pub(crate) fn detach_prepared(&mut self) -> Option<Arc<PreparedDataKeys>> {
+  self.prepared_data.take()
+ }
+ pub(crate) fn data_snapshot(&self) -> Result<Arc<PreparedDataKeys>, StcpError> {
+  self.prepared_data.as_ref().cloned().ok_or(StcpError::InvalidState)
+ }
  pub fn invalidate(&mut self) {
+  self.prepared_data.take();
   wipe_secret(&mut self.secret_key);
   if let Some(mut key)=self.tx_key.take(){wipe_secret(&mut key);}
   if let Some(mut key)=self.rx_key.take(){wipe_secret(&mut key);}
@@ -114,6 +165,12 @@ impl CryptoContext{
   }
   self.tx_control_key = self.tx_key.as_ref().map(crate::kdf::derive_control_key);
   self.rx_control_key = self.rx_key.as_ref().map(crate::kdf::derive_control_key);
+  // Key preparation runs outside the socket spinlock during handshake.
+  // No per-DATA-frame allocation or AES key expansion remains.
+  self.prepared_data = Some(PreparedDataKeys::new(
+   self.tx_key.as_ref().ok_or(StcpError::Crypto)?,
+   self.rx_key.as_ref().ok_or(StcpError::Crypto)?,
+  )?);
   crypto_diag_stage_set(100);
   Ok(())
  }
@@ -138,6 +195,7 @@ impl CryptoContext{
  pub fn encrypt_into(&self,nonce:u64,aad:&[u8],plain:&[u8],out:&mut[u8])->Result<usize,StcpError>{
   let required=plain.len().checked_add(AES_GCM_TAG_LEN).ok_or(StcpError::NoMem)?;
   if out.len()<required{return Err(StcpError::NoMem);}
+  if let Some(prepared)=&self.prepared_data { return prepared.encrypt_into(nonce,aad,plain,out); }
   let key=self.tx_key.as_ref().ok_or(StcpError::InvalidState)?;
   let r=unsafe{stcp_kernel_aes256_gcm_encrypt(key.as_ptr(),nonce,nc(aad),aad.len(),nc(plain),plain.len(),out.as_mut_ptr(),out.len())};
   if r!=0{out[..required].fill(0);return Err(StcpError::Crypto);}
@@ -155,6 +213,7 @@ impl CryptoContext{
  pub fn decrypt_in_place(&self,nonce:u64,aad:&[u8],cipher_and_tag:&mut[u8])->Result<usize,StcpError>{
   if cipher_and_tag.len()<AES_GCM_TAG_LEN{return Err(StcpError::Crypto);}
   let required=cipher_and_tag.len()-AES_GCM_TAG_LEN;
+  if let Some(prepared)=&self.prepared_data { return prepared.decrypt_in_place(nonce,aad,cipher_and_tag); }
   let key=self.rx_key.as_ref().ok_or(StcpError::InvalidState)?;
   let r=unsafe{stcp_kernel_aes256_gcm_decrypt_in_place(key.as_ptr(),nonce,nc(aad),aad.len(),cipher_and_tag.as_mut_ptr(),cipher_and_tag.len())};
   if r!=0{cipher_and_tag[..required].fill(0);return Err(StcpError::Crypto);}

@@ -53,6 +53,11 @@ static int stcp_refresh_auto_compression_level(struct stcp_sock *ssk)
 	return 0;
 }
 
+/* Opt-in diagnostics for socket lifetime and recvmsg investigations. */
+static bool stcp_lifetime_debug;
+module_param_named(lifetime_debug, stcp_lifetime_debug, bool, 0600);
+MODULE_PARM_DESC(lifetime_debug, "Enable STCP socket lifetime diagnostics");
+
 /*
  * Crash-debug instrumentation for the socket lifetime / LSM recvmsg race.
  *
@@ -1077,7 +1082,8 @@ static int stcp_recvmsg(
 	ssize_t ret;
 	int wait_ret;
 
-	stcp_debug_socket_state("recvmsg-enter", sock);
+	if (unlikely(stcp_lifetime_debug))
+		stcp_debug_socket_state("recvmsg-enter", sock);
 
 	if (!sock || !msg)
 		return -EINVAL;

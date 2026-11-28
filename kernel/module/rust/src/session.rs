@@ -996,7 +996,7 @@ pub fn send(
                 inner.tx_nonce,
                 inner.last_rx_sequence.unwrap_or(0),
                 inner.connection_id,
-                inner.crypto.clone(),
+                inner.crypto.data_snapshot()?,
             )
         };
 
@@ -1399,7 +1399,7 @@ fn authenticate_data_frame(ctx: &StcpContext, mut frame: WireFrame) -> Option<Bu
     let crypto = {
         let inner = ctx.inner.lock();
         if frame.header.connection_id != inner.connection_id { return None; }
-        inner.crypto.clone()
+        inner.crypto.data_snapshot().ok()?
     };
     let nonce = u64::from_be_bytes(frame.payload[..NONCE_LEN].try_into().ok()?);
     let plaintext_len = crypto.decrypt_in_place(
@@ -1943,9 +1943,10 @@ pub(crate) fn fail_rx_budget(ctx: &StcpContext) { fail_rx_error(ctx, -105); }
 
 fn fail_rx_error(ctx: &StcpContext, error: i32) {
     let mut first_error = false;
-    let (owner, endpoint) = {
+    let (owner, endpoint, detached_keys) = {
         let mut inner = ctx.inner.lock();
         inner.state = SocketState::Error;
+        let detached_keys = inner.crypto.detach_prepared();
         // Stop using this connection's secrets immediately. Any detached
         // crypto snapshots remain a separate ownership concern for audit.
         inner.crypto.invalidate();
@@ -1959,8 +1960,10 @@ fn fail_rx_error(ctx: &StcpContext, error: i32) {
         // Make the existing wait predicate observe this terminal state.
         inner.peer_eof = true;
         inner.out_of_order_frames.clear();
-        (inner.owner, inner.connection.as_ref().map(|e| (e.shared.clone(), e.side)))
+        (inner.owner, inner.connection.as_ref().map(|e| (e.shared.clone(), e.side)), detached_keys)
     };
+    // Last Arc drop may free C memory: do it outside the socket spinlock.
+    drop(detached_keys);
     if let Some((shared, side)) = endpoint {
         incoming_queue(&shared, side).lock().clear();
     }

@@ -492,29 +492,24 @@ fn fill_application_buffer(ctx: &StcpContext) -> Result<(), StcpError> {
                     return protocol_error(ctx);
                 }
 
-                remove_header(&mut wire);
-
+                // Peek at the nonce before consuming any bytes. If the
+                // ciphertext allocation fails, the complete wire frame
+                // remains queued for a later attempt.
+                let mut prefix = [0u8; STCP_HEADER_LEN + NONCE_LEN];
+                if wire.peek_prefix(&mut prefix) != prefix.len() {
+                    return Err(StcpError::Protocol);
+                }
                 let mut nonce_bytes = [0u8; NONCE_LEN];
-
-                for byte in &mut nonce_bytes {
-                    *byte = wire
-                        .pop_front()
-                        .ok_or(StcpError::Protocol)?;
-                }
-
+                nonce_bytes.copy_from_slice(&prefix[STCP_HEADER_LEN..]);
                 let nonce = u64::from_be_bytes(nonce_bytes);
+
                 let ciphertext_len = header.payload_len - NONCE_LEN;
-                let mut ciphertext = Vec::new();
-
-                ciphertext
-                    .try_reserve_exact(ciphertext_len)
-                    .map_err(|_| StcpError::NoMem)?;
-
-                for _ in 0..ciphertext_len {
-                    ciphertext.push(
-                        wire.pop_front().ok_or(StcpError::Protocol)?,
-                    );
-                }
+                // Bulk-copy fragmented input; detach an exact owned chunk
+                // without copying when the queue layout permits it.
+                let ciphertext = wire.take_after_prefix(
+                    STCP_HEADER_LEN + NONCE_LEN,
+                    ciphertext_len,
+                )?;
 
                 let is_end = header.packet_type == PacketType::DataChunkEnd;
                 encrypted_frames.push((header, nonce, ciphertext));

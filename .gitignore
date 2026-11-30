@@ -133,3 +133,11 @@ support-bundle-*
 .env.*
 !.env.example
 
+
+# Generated test and build artifacts
+robot-results/
+**/target/
+*.bak
+*.bak-*
+*.log
+*.log-*

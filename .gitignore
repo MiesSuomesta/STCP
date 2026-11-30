@@ -141,3 +141,7 @@ robot-results/
 *.bak-*
 *.log
 *.log-*
+
+# Local backups and kernel build artifacts
+*.before-*
+*.mod.S

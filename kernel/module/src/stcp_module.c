@@ -50,6 +50,37 @@ u32 stcp_compression_get_default_compression_level(void)
 	return (u32)READ_ONCE(compression_default_compression_level);
 }
 
+/* Experimental Linux UDP window; change only between connections. */
+static unsigned int stcp_send_window = 8;
+
+static int stcp_param_set_send_window(const char *val, const struct kernel_param *kp)
+{
+	unsigned int window;
+	int ret = kstrtouint(val, 0, &window);
+
+	if (ret)
+		return ret;
+	if (window < 8 || window > 128)
+		return -EINVAL;
+	WRITE_ONCE(*(unsigned int *)kp->arg, window);
+	return 0;
+}
+
+static const struct kernel_param_ops stcp_send_window_ops = {
+	.set = stcp_param_set_send_window,
+	.get = param_get_uint,
+};
+
+module_param_cb(send_window, &stcp_send_window_ops, &stcp_send_window, 0644);
+MODULE_PARM_DESC(send_window,
+	"UDP send/reorder window in frames (8..128, default 8); change between connections");
+
+unsigned int stcp_get_send_window(void);
+unsigned int stcp_get_send_window(void)
+{
+	return READ_ONCE(stcp_send_window);
+}
+
 static atomic_t drop_budget = ATOMIC_INIT(0);
 static atomic_t duplicate_budget = ATOMIC_INIT(0);
 static atomic_t reorder_budget = ATOMIC_INIT(0);

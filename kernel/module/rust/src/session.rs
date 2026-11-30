@@ -6,7 +6,7 @@ use alloc::{
 
 use core::{
     ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use crate::{
@@ -58,6 +58,83 @@ static LISTENERS: SpinLock<Vec<ListenerEntry>> =
     SpinLock::new(Vec::new());
 
 static NEXT_CONNECTION_ID: AtomicU32 = AtomicU32::new(1);
+
+// Module-wide, monotonic parser diagnostics. Relaxed ordering is sufficient.
+
+// Module-wide UDP reliability diagnostics; no wire or timer changes.
+static TX_WINDOW_FULL: AtomicU64 = AtomicU64::new(0);
+static ACK_TX_COUNT: AtomicU64 = AtomicU64::new(0);
+static ACK_RX_COUNT: AtomicU64 = AtomicU64::new(0);
+static ACK_RTT_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static ACK_RTT_SUM_NS: AtomicU64 = AtomicU64::new(0);
+static ACK_RTT_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static RETX_FRAMES: AtomicU64 = AtomicU64::new(0);
+static RETX_TIMEOUT_COUNT: AtomicU64 = AtomicU64::new(0);
+static TX_WAKEUP_COUNT: AtomicU64 = AtomicU64::new(0);
+static TX_RESUME_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static TX_RESUME_SUM_NS: AtomicU64 = AtomicU64::new(0);
+static TX_RESUME_MAX_NS: AtomicU64 = AtomicU64::new(0);
+unsafe extern "C" { fn stcp_diag_now_ns() -> u64; }
+#[inline]
+fn diag_now_ns() -> u64 { unsafe { stcp_diag_now_ns() } }
+#[inline]
+fn diag_inc(counter: &AtomicU64) { counter.fetch_add(1, Ordering::Relaxed); }
+#[inline]
+fn diag_sample(count: &AtomicU64, sum: &AtomicU64, max: &AtomicU64, ns: u64) {
+    diag_inc(count);
+    sum.fetch_add(ns, Ordering::Relaxed);
+    max.fetch_max(ns, Ordering::Relaxed);
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn stcp_diag_snapshot(out: *mut u64) {
+    if out.is_null() { return; }
+    let values = [
+        TX_WINDOW_FULL.load(Ordering::Relaxed),
+        ACK_TX_COUNT.load(Ordering::Relaxed),
+        ACK_RX_COUNT.load(Ordering::Relaxed),
+        ACK_RTT_SAMPLES.load(Ordering::Relaxed),
+        ACK_RTT_SUM_NS.load(Ordering::Relaxed),
+        ACK_RTT_MAX_NS.load(Ordering::Relaxed),
+        RETX_FRAMES.load(Ordering::Relaxed),
+        RETX_TIMEOUT_COUNT.load(Ordering::Relaxed),
+        TX_WAKEUP_COUNT.load(Ordering::Relaxed),
+        TX_RESUME_SAMPLES.load(Ordering::Relaxed),
+        TX_RESUME_SUM_NS.load(Ordering::Relaxed),
+        TX_RESUME_MAX_NS.load(Ordering::Relaxed),
+    ];
+    unsafe { core::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len()); }
+}
+
+static RX_PARSER_EMPTY: AtomicU64 = AtomicU64::new(0);
+static RX_PARSER_FRAMES: AtomicU64 = AtomicU64::new(0);
+static RX_PARSER_LIMIT_HITS: AtomicU64 = AtomicU64::new(0);
+// Ready-state parser passes skipped because the incoming wire queue was empty.
+static RX_PARSER_EMPTY_FASTPATH: AtomicU64 = AtomicU64::new(0);
+
+// Separate getter preserves the existing StcpParserPerf C ABI layout.
+#[unsafe(no_mangle)]
+pub extern "C" fn stcp_rust_parser_empty_fastpath_count() -> u64 {
+    RX_PARSER_EMPTY_FASTPATH.load(Ordering::Relaxed)
+}
+
+#[repr(C)]
+pub struct StcpParserPerf {
+    rx_parser_empty: u64,
+    rx_parser_frames: u64,
+    rx_parser_limit_hits: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn stcp_rust_parser_perf_snapshot(out: *mut StcpParserPerf) {
+    if out.is_null() { return; }
+    let snapshot = StcpParserPerf {
+        rx_parser_empty: RX_PARSER_EMPTY.load(Ordering::Relaxed),
+        rx_parser_frames: RX_PARSER_FRAMES.load(Ordering::Relaxed),
+        rx_parser_limit_hits: RX_PARSER_LIMIT_HITS.load(Ordering::Relaxed),
+    };
+    unsafe { core::ptr::write(out, snapshot); }
+}
+
 
 unsafe extern "C" {
     fn stcp_carrier_destroy(carrier: *mut core::ffi::c_void);
@@ -146,6 +223,15 @@ fn extract_next_wire_frame(ctx: &StcpContext, queue: &SpinLock<ByteQueue>) -> Re
 // !!! KEEP IN SYNC WITH ZEPHYR MODULE !!!
 //
 const STCP_SEND_WINDOW: usize = 8;
+
+unsafe extern "C" {
+    fn stcp_get_send_window() -> u32;
+}
+
+#[inline]
+fn udp_send_window() -> usize {
+    (unsafe { stcp_get_send_window() } as usize).clamp(8, 128)
+}
 const STCP_ACK_EVERY_FRAMES: u8 = 4;
 
 const STCP_MAX_RETRANSMIT_PER_TICK: usize = 4;
@@ -352,6 +438,8 @@ pub fn connect(
         inner.highest_acked_sequence = None;
         reset_reliability(&mut inner);
         inner.pending_frames.clear();
+        inner.diag_window_blocked = false;
+        inner.diag_ack_release_ns = None;
         inner.out_of_order_frames.clear();
         inner.last_rx_sequence = None;
 
@@ -407,6 +495,8 @@ pub fn connect(
         inner.highest_acked_sequence = None;
         reset_reliability(&mut inner);
         inner.pending_frames.clear();
+        inner.diag_window_blocked = false;
+        inner.diag_ack_release_ns = None;
         inner.out_of_order_frames.clear();
         inner.last_rx_sequence = None;
 
@@ -474,6 +564,8 @@ pub fn connect(
             inner.highest_acked_sequence = None;
             reset_reliability(&mut inner);
             inner.pending_frames.clear();
+        inner.diag_window_blocked = false;
+        inner.diag_ack_release_ns = None;
             inner.out_of_order_frames.clear();
             inner.last_rx_sequence = None;
             shared.set_owner(Side::A, inner.owner);
@@ -927,7 +1019,7 @@ pub fn can_send(ctx: &StcpContext, data_len: usize) -> bool {
 
     let inner = ctx.inner.lock();
     inner.state == SocketState::Ready &&
-        inner.pending_frames.len() + frame_count <= STCP_SEND_WINDOW
+        inner.pending_frames.len() + frame_count <= if reliable { udp_send_window() } else { STCP_SEND_WINDOW }
 }
 
 pub fn send(
@@ -963,12 +1055,22 @@ pub fn send(
     };
 
     if reliable {
-        let inner = ctx.inner.lock();
-        if inner.pending_frames.len() + frame_count > STCP_SEND_WINDOW {
+        let mut inner = ctx.inner.lock();
+        if inner.pending_frames.len() + frame_count > udp_send_window() {
+            diag_inc(&TX_WINDOW_FULL);
+            inner.diag_window_blocked = true;
             return Err(StcpError::Again);
         }
     }
 
+    if reliable {
+        let mut inner = ctx.inner.lock();
+        if let Some(start) = inner.diag_ack_release_ns.take() {
+            diag_sample(&TX_RESUME_SAMPLES, &TX_RESUME_SUM_NS, &TX_RESUME_MAX_NS,
+                diag_now_ns().saturating_sub(start));
+        }
+        inner.diag_window_blocked = false;
+    }
     let payload_limit = frame_payload_len(ctx);
     let mut position = 0usize;
 
@@ -1150,11 +1252,12 @@ pub fn send(
                 }
                 inner.tx_nonce = next_nonce;
                 inner.tx_sequence = next_sequence;
-                let rto_ms = inner.rto_ms.max(STCP_INITIAL_RTO_MS);
+                let rto_ms = clamp_rto(inner.rto_ms);
                 inner.pending_frames.push_back(PendingFrame {
                     sequence,
                     bytes: frame.clone(),
                     last_sent_ms: crate::rx_policy::now_ms(),
+                    diag_sent_ns: diag_now_ns(),
                     rto_ms,
                     retries: 0,
                     retransmitted: false,
@@ -1369,6 +1472,14 @@ fn fill_application_buffer_locked(ctx: &StcpContext) -> Result<(), StcpError> {
         }
     }
 
+    RX_PARSER_FRAMES.fetch_add(extracted as u64, Ordering::Relaxed);
+    if extracted == 0 {
+        RX_PARSER_EMPTY.fetch_add(1, Ordering::Relaxed);
+    }
+    if extracted == MAX_RX_FRAMES_PER_PASS {
+        RX_PARSER_LIMIT_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+
     let mut should_wake = became_readable;
 
     if peer_eof {
@@ -1433,7 +1544,7 @@ fn buffer_out_of_order_frame(
     if frame.payload.capacity() > RX_REORDER_BUDGET.saturating_sub(retained) {
         return Err(StcpError::Kernel(-105));
     }
-    if inner.out_of_order_frames.len() >= STCP_SEND_WINDOW {
+    if inner.out_of_order_frames.len() >= udp_send_window() {
         drop(inner);
         return protocol_error(ctx);
     }
@@ -1645,6 +1756,7 @@ fn update_acknowledgment(
         return protocol_error(ctx);
     }
 
+    diag_inc(&ACK_RX_COUNT);
     if inner.highest_acked_sequence
         .map(|previous| acknowledgment > previous)
         .unwrap_or(true)
@@ -1663,6 +1775,8 @@ fn update_acknowledgment(
              * that has been retransmitted because the ACK is ambiguous.
              */
             if !frame.retransmitted {
+                diag_sample(&ACK_RTT_SAMPLES, &ACK_RTT_SUM_NS, &ACK_RTT_MAX_NS,
+                    diag_now_ns().saturating_sub(frame.diag_sent_ns));
                 let sample_ms = crate::rx_policy::now_ms()
                     .saturating_sub(frame.last_sent_ms)
                     .clamp(1, u32::MAX as u64) as u32;
@@ -1677,6 +1791,12 @@ fn update_acknowledgment(
     // ACK_SEND_WAKE_FIX: publish available capacity before waking send().
     let released = inner.pending_frames.len() < pending_before;
     let owner = inner.owner;
+    if released && owner != 0 {
+        diag_inc(&TX_WAKEUP_COUNT);
+        if inner.diag_window_blocked && inner.diag_ack_release_ns.is_none() {
+            inner.diag_ack_release_ns = Some(diag_now_ns());
+        }
+    }
     drop(inner);
     if released {
         wake_recv(owner);
@@ -1728,6 +1848,7 @@ fn queue_ack(
     let (shared, side) = connection_for_data(ctx)?;
     let frame = authenticated_control_frame(ctx, PacketType::Ack, 0, sequence)?;
     send_frame(ctx, &shared, side, &frame, 0)?;
+    diag_inc(&ACK_TX_COUNT);
     Ok(())
 }
 
@@ -1819,6 +1940,7 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
                 continue;
             }
 
+            diag_inc(&RETX_TIMEOUT_COUNT);
             pending.last_sent_ms = now_ms;
             pending.retries = pending.retries.saturating_add(1);
             pending.retransmitted = true;
@@ -1856,6 +1978,7 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
 
     for frame in retransmit.into_iter().flatten() {
         send_frame(ctx, &shared, side, &frame, 0)?;
+        diag_inc(&RETX_FRAMES);
     }
 
     Ok(true)
@@ -1951,6 +2074,8 @@ fn fail_rx_error(ctx: &StcpContext, error: i32) {
         // crypto snapshots remain a separate ownership concern for audit.
         inner.crypto.invalidate();
         inner.pending_frames.clear();
+        inner.diag_window_blocked = false;
+        inner.diag_ack_release_ns = None;
         inner.out_of_order_frames.clear();
         if inner.rx_terminal_errno == 0 { inner.rx_terminal_errno = error; first_error = true; }
         inner.rx_paused = false;
@@ -2131,7 +2256,20 @@ pub(crate) fn progress_receive(ctx: &StcpContext) -> Result<bool, StcpError> {
             }
             if result.is_ok() {
                 let state = ctx.inner.lock().state;
-                if state == SocketState::Ready || state == SocketState::Closed {
+                if state == SocketState::Ready {
+                    // Parser ownership is held here. A concurrent carrier append
+                    // marks parser_pending; the enclosing loop retries that event.
+                    // Keep Handshake/Closed behavior unchanged.
+                    let empty_wire = match connection_for_data(ctx) {
+                        Ok((shared, side)) => incoming_queue(&shared, side).lock().is_empty(),
+                        Err(_) => false, // Preserve original error handling.
+                    };
+                    if empty_wire {
+                        RX_PARSER_EMPTY_FASTPATH.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        result = fill_application_buffer_locked(ctx);
+                    }
+                } else if state == SocketState::Closed {
                     result = fill_application_buffer_locked(ctx);
                 }
             }
@@ -2255,6 +2393,8 @@ pub fn release(ctx: &StcpContext) {
         let queued_children = core::mem::take(&mut inner.accept_queue);
 
         inner.pending_frames.clear();
+        inner.diag_window_blocked = false;
+        inner.diag_ack_release_ns = None;
         inner.out_of_order_frames.clear();
         inner.rx_app_data.clear();
         inner.rx_message_ready = false;

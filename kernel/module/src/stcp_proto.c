@@ -74,7 +74,7 @@ static void stcp_retransmit_workfn(struct work_struct *work)
 	);
 
 	active = atomic_inc_return(&ssk->retransmit_callbacks);
-	pr_err("stcp-lifetime: RETX-ENTER id=%llu ssk=%px sk=%px ctx=%px carrier=%px "
+	no_printk("stcp-lifetime: RETX-ENTER id=%llu ssk=%px sk=%px ctx=%px carrier=%px "
 	       "started=%d teardown=%d active=%d pid=%d comm=%s\n",
 	       READ_ONCE(ssk->lifetime_id), ssk, &ssk->sk,
 	       READ_ONCE(ssk->rust_ctx), READ_ONCE(ssk->carrier),
@@ -118,7 +118,7 @@ static void stcp_retransmit_workfn(struct work_struct *work)
 
 out:
 	active = atomic_dec_return(&ssk->retransmit_callbacks);
-	pr_err("stcp-lifetime: RETX-EXIT id=%llu ssk=%px ctx=%px carrier=%px "
+	no_printk("stcp-lifetime: RETX-EXIT id=%llu ssk=%px ctx=%px carrier=%px "
 	       "started=%d teardown=%d active=%d requeued=%d pid=%d comm=%s\n",
 	       READ_ONCE(ssk->lifetime_id), ssk,
 	       READ_ONCE(ssk->rust_ctx), READ_ONCE(ssk->carrier),
@@ -170,14 +170,14 @@ void stcp_stop_retransmit_work(struct stcp_sock *ssk)
 	 * will then return without requeueing itself.  Always cancel synchronously:
 	 * the flag may already be false while delayed_work is still pending.
 	 */
-	pr_err("stcp-lifetime: RETX-STOP-ENTER id=%llu ssk=%px active=%d pending=%d teardown=%d\n",
+	no_printk("stcp-lifetime: RETX-STOP-ENTER id=%llu ssk=%px active=%d pending=%d teardown=%d\n",
 	       READ_ONCE(ssk->lifetime_id), ssk,
 	       atomic_read(&ssk->retransmit_callbacks),
 	       delayed_work_pending(&ssk->retransmit_work),
 	       READ_ONCE(ssk->teardown_started));
 	WRITE_ONCE(ssk->retransmit_work_started, false);
 	cancel_delayed_work_sync(&ssk->retransmit_work);
-	pr_err("stcp-lifetime: RETX-STOP-EXIT id=%llu ssk=%px active=%d pending=%d teardown=%d\n",
+	no_printk("stcp-lifetime: RETX-STOP-EXIT id=%llu ssk=%px active=%d pending=%d teardown=%d\n",
 	       READ_ONCE(ssk->lifetime_id), ssk,
 	       atomic_read(&ssk->retransmit_callbacks),
 	       delayed_work_pending(&ssk->retransmit_work),
@@ -274,7 +274,7 @@ static int stcp_create(
 	atomic_set(&ssk->retransmit_callbacks, 0);
 	atomic_set(&ssk->recv_callbacks, 0);
 	init_waitqueue_head(&ssk->recv_drain_wq);
-	pr_err("stcp-lifetime: SOCK-CREATE id=%llu ssk=%px sk=%px sock=%px pid=%d comm=%s\n",
+	no_printk("stcp-lifetime: SOCK-CREATE id=%llu ssk=%px sk=%px sock=%px pid=%d comm=%s\n",
 	       ssk->lifetime_id, ssk, sk, sock, current->pid, current->comm);
 	mutex_init(&ssk->connect_lock);
 	ssk->connect_address = 0;
@@ -371,7 +371,7 @@ struct sock *stcp_alloc_child_sock(
 	ssk = stcp_sk(newsk);
 	ssk->rust_ctx = NULL;
 	ssk->carrier = NULL;
-	pr_err("stcp-debug: child-alloc newsock=%px newsk=%px ssk=%px "
+	no_printk("stcp-debug: child-alloc newsock=%px newsk=%px ssk=%px "
 	       "sk_security=%px sock_state=%d sk_state=%u pid=%d comm=%s\n",
 	       newsock, newsk, ssk,
 #ifdef CONFIG_SECURITY
@@ -390,7 +390,7 @@ struct sock *stcp_alloc_child_sock(
 	atomic_set(&ssk->retransmit_callbacks, 0);
 	atomic_set(&ssk->recv_callbacks, 0);
 	init_waitqueue_head(&ssk->recv_drain_wq);
-	pr_err("stcp-lifetime: CHILD-CREATE id=%llu ssk=%px sk=%px sock=%px pid=%d comm=%s\n",
+	no_printk("stcp-lifetime: CHILD-CREATE id=%llu ssk=%px sk=%px sock=%px pid=%d comm=%s\n",
 	       ssk->lifetime_id, ssk, newsk, newsock, current->pid, current->comm);
 	mutex_init(&ssk->connect_lock);
 	ssk->connect_address = 0;

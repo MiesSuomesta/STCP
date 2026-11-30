@@ -22,3 +22,7 @@ endif
 ifeq ($(STCP_HAVE_BIND_SOCKADDR_UNSIZED),1)
 ccflags-y += -DSTCP_HAVE_BIND_SOCKADDR_UNSIZED=1
 endif
+
+ifeq ($(STCP_HAVE_PROC_SHOW),1)
+ccflags-y += -DSTCP_HAVE_PROC_SHOW=1
+endif

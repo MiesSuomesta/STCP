@@ -1,4 +1,6 @@
 #include <linux/errno.h>
+#include <linux/atomic.h>
+#include <linux/ktime.h>
 #include <linux/fcntl.h>
 #include <linux/in.h>
 #include <linux/jiffies.h>
@@ -73,14 +75,14 @@ static void stcp_debug_socket_state(const char *where, struct socket *sock)
     void *security = NULL;
 
     if (!sock) {
-        pr_err("stcp-debug: %s sock=NULL pid=%d comm=%s\n",
+        no_printk("stcp-debug: %s sock=NULL pid=%d comm=%s\n",
                where, current->pid, current->comm);
         return;
     }
 
     sk = READ_ONCE(sock->sk);
     if (!sk) {
-        pr_err("stcp-debug: %s sock=%px sk=NULL sock_state=%d pid=%d comm=%s\n",
+        no_printk("stcp-debug: %s sock=%px sk=NULL sock_state=%d pid=%d comm=%s\n",
                where, sock, READ_ONCE(sock->state), current->pid, current->comm);
         return;
     }
@@ -90,7 +92,7 @@ static void stcp_debug_socket_state(const char *where, struct socket *sock)
     security = READ_ONCE(sk->sk_security);
 #endif
 
-    pr_err("stcp-debug: %s sock=%px sk=%px ssk=%px sk_security=%px "
+    no_printk("stcp-debug: %s sock=%px sk=%px ssk=%px sk_security=%px "
            "sock_state=%d sk_state=%u ctx=%px carrier=%px "
            "txbuf=%px rxbuf=%px pid=%d comm=%s\n",
            where,
@@ -234,7 +236,7 @@ static int stcp_release(struct socket *sock)
 
 	sk = READ_ONCE(sock->sk);
 	if (!sk) {
-		pr_err("stcp-debug: release-no-sk sock=%px pid=%d comm=%s\n",
+		no_printk("stcp-debug: release-no-sk sock=%px pid=%d comm=%s\n",
 		       sock, current->pid, current->comm);
 		return 0;
 	}
@@ -243,7 +245,7 @@ static int stcp_release(struct socket *sock)
 	if (xchg(&ssk->teardown_started, true))
 		pr_err("STCP-LIFETIME-BUG: duplicate/concurrent release id=%llu sock=%px sk=%px ssk=%px pid=%d comm=%s\n",
 		       READ_ONCE(ssk->lifetime_id), sock, sk, ssk, current->pid, current->comm);
-	pr_err("stcp-lifetime: RELEASE-MARK id=%llu sock=%px sk=%px ssk=%px ctx=%px carrier=%px retx_active=%d retx_pending=%d pid=%d comm=%s\n",
+	no_printk("stcp-lifetime: RELEASE-MARK id=%llu sock=%px sk=%px ssk=%px ctx=%px carrier=%px retx_active=%d retx_pending=%d pid=%d comm=%s\n",
 	       READ_ONCE(ssk->lifetime_id), sock, sk, ssk,
 	       READ_ONCE(ssk->rust_ctx), READ_ONCE(ssk->carrier),
 	       atomic_read(&ssk->retransmit_callbacks),
@@ -263,7 +265,7 @@ static int stcp_release(struct socket *sock)
 	 */
 	stcp_debug_socket_state("release-sk-kept-attached", sock);
 
-	pr_err("stcp-debug: release-stop-retransmit sk=%px ssk=%px ctx=%px carrier=%px\n",
+	no_printk("stcp-debug: release-stop-retransmit sk=%px ssk=%px ctx=%px carrier=%px\n",
 	       sk, ssk, READ_ONCE(ssk->rust_ctx), READ_ONCE(ssk->carrier));
 	stcp_stop_retransmit_work(ssk);
 
@@ -313,11 +315,11 @@ static int stcp_release(struct socket *sock)
 		);
 
 	/* Detach pointers exactly once, including concurrent error teardown. */
-	pr_err("stcp-debug: release-before-xchg sk=%px ssk=%px ctx=%px carrier=%px\n",
+	no_printk("stcp-debug: release-before-xchg sk=%px ssk=%px ctx=%px carrier=%px\n",
 	       sk, ssk, READ_ONCE(ssk->rust_ctx), READ_ONCE(ssk->carrier));
 	rust_ctx = xchg(&ssk->rust_ctx, NULL);
 	carrier = xchg(&ssk->carrier, NULL);
-	pr_err("stcp-debug: release-after-xchg sk=%px ssk=%px old_ctx=%px old_carrier=%px "
+	no_printk("stcp-debug: release-after-xchg sk=%px ssk=%px old_ctx=%px old_carrier=%px "
 	       "ctx_now=%px carrier_now=%px\n",
 	       sk, ssk, rust_ctx, carrier,
 	       READ_ONCE(ssk->rust_ctx), READ_ONCE(ssk->carrier));
@@ -382,10 +384,10 @@ static int stcp_release(struct socket *sock)
 	lifetime_id = READ_ONCE(ssk->lifetime_id);
 	retransmit_callbacks = atomic_read(&ssk->retransmit_callbacks);
 
-	pr_err("stcp-debug: release-before-sock-orphan sock=%px sk=%px ssk=%px pid=%d comm=%s\n",
+	no_printk("stcp-debug: release-before-sock-orphan sock=%px sk=%px ssk=%px pid=%d comm=%s\n",
 	       sock, sk, ssk, current->pid, current->comm);
 	sock_orphan(sk);
-	pr_err("stcp-debug: release-before-sk-common-release sock=%px sk=%px ssk=%px\n",
+	no_printk("stcp-debug: release-before-sk-common-release sock=%px sk=%px ssk=%px\n",
 	       sock, sk, ssk);
 	sk_common_release(sk);
 
@@ -394,16 +396,16 @@ static int stcp_release(struct socket *sock)
 	 * from the protocol sock.  __sock_release() also clears this field after
 	 * ->release() returns, so this assignment is intentionally idempotent.
 	 */
-	pr_err("stcp-debug: release-before-final-sk-null sock=%px old_sk=%px pid=%d comm=%s\n",
+	no_printk("stcp-debug: release-before-final-sk-null sock=%px old_sk=%px pid=%d comm=%s\n",
 	       sock, sk, current->pid, current->comm);
 	WRITE_ONCE(sock->sk, NULL);
-	pr_err("stcp-debug: release-after-final-sk-null sock=%px old_sk=%px pid=%d comm=%s\n",
+	no_printk("stcp-debug: release-after-final-sk-null sock=%px old_sk=%px pid=%d comm=%s\n",
 	       sock, sk, current->pid, current->comm);
 
-	pr_err("stcp-lifetime: RELEASE-EXIT id=%llu sock=%px old_sk=%px retx_active=%d pid=%d comm=%s\n",
+	no_printk("stcp-lifetime: RELEASE-EXIT id=%llu sock=%px old_sk=%px retx_active=%d pid=%d comm=%s\n",
 	       lifetime_id, sock, sk, retransmit_callbacks,
 	       current->pid, current->comm);
-	pr_err("stcp-debug: release-exit sock=%px old_sk=%px pid=%d comm=%s\n",
+	no_printk("stcp-debug: release-exit sock=%px old_sk=%px pid=%d comm=%s\n",
 	       sock, sk, current->pid, current->comm);
 
 	return 0;
@@ -982,6 +984,25 @@ static int stcp_accept(
 	return 0;
 }
 
+static atomic64_t diag_wait_count = ATOMIC64_INIT(0);
+static atomic64_t diag_wait_sum = ATOMIC64_INIT(0);
+static atomic64_t diag_wait_max = ATOMIC64_INIT(0);
+void stcp_diag_wait_snapshot(u64 *out);
+void stcp_diag_wait_snapshot(u64 *out)
+{
+    out[0] = atomic64_read(&diag_wait_count);
+    out[1] = atomic64_read(&diag_wait_sum);
+    out[2] = atomic64_read(&diag_wait_max);
+}
+static void stcp_diag_wait_record(u64 ns)
+{
+    s64 old = atomic64_read(&diag_wait_max);
+    atomic64_inc(&diag_wait_count);
+    atomic64_add(ns, &diag_wait_sum);
+    while ((u64)old < ns && !atomic64_try_cmpxchg(&diag_wait_max, &old, ns))
+        ;
+}
+
 static int stcp_sendmsg(
 	struct socket *sock,
 	struct msghdr *msg,
@@ -1013,6 +1034,7 @@ static int stcp_sendmsg(
 	while (total < len) {
 		size_t chunk = min_t(size_t, len - total, STCP_IO_BUFFER_MAX);
 		int wait_ret;
+		u64 wait_start;
 
 		ret = stcp_ensure_io_buffer(
 			&ssk->tx_buffer,
@@ -1036,6 +1058,7 @@ static int stcp_sendmsg(
 				break;
 			if (msg->msg_flags & MSG_DONTWAIT)
 				break;
+			wait_start = ktime_get_ns();
 			wait_ret = wait_event_interruptible_timeout(
 				ssk->recv_wq,
 				/* Terminal errno also ends the wait; retry send to
@@ -1043,6 +1066,7 @@ static int stcp_sendmsg(
                 stcp_rust_can_send(ssk->rust_ctx, chunk) != 0,
 				msecs_to_jiffies(STCP_SEND_READY_TIMEOUT_MS)
 			);
+			stcp_diag_wait_record(ktime_get_ns() - wait_start);
 			if (wait_ret < 0) {
 				ret = wait_ret;
 				break;
@@ -1090,7 +1114,7 @@ static int stcp_recvmsg(
 
 	sk = READ_ONCE(sock->sk);
 	if (!sk) {
-		pr_err("stcp-debug: recvmsg-no-sk sock=%px msg=%px len=%zu flags=0x%x "
+		no_printk("stcp-debug: recvmsg-no-sk sock=%px msg=%px len=%zu flags=0x%x "
 		       "pid=%d comm=%s\n",
 		       sock, msg, len, flags, current->pid, current->comm);
 		return -EINVAL;
@@ -1108,7 +1132,7 @@ static int stcp_recvmsg(
 
 	ssk = stcp_sk(sk);
 	if (!READ_ONCE(ssk->rust_ctx)) {
-		pr_err("stcp-debug: recvmsg-no-ctx sock=%px sk=%px ssk=%px carrier=%px\n",
+		no_printk("stcp-debug: recvmsg-no-ctx sock=%px sk=%px ssk=%px carrier=%px\n",
 		       sock, sk, ssk, READ_ONCE(ssk->carrier));
 		return -EINVAL;
 	}
@@ -1158,7 +1182,7 @@ static int stcp_recvmsg(
 
 	mutex_unlock(&ssk->rx_lock);
 	if (READ_ONCE(stcp_verbose_debug))
-	pr_err("stcp-debug: recvmsg-exit sock=%px sk=%px ssk=%px ctx=%px carrier=%px "
+	no_printk("stcp-debug: recvmsg-exit sock=%px sk=%px ssk=%px ctx=%px carrier=%px "
 	       "ret=%zd len=%zu flags=0x%x pid=%d comm=%s\n",
 	       sock, sk, ssk, READ_ONCE(ssk->rust_ctx), READ_ONCE(ssk->carrier),
 	       ret, len, flags, current->pid, current->comm);
@@ -1217,8 +1241,19 @@ static __poll_t stcp_poll(
 	if (stcp_rust_has_data(ssk->rust_ctx) != 0)
 		mask |= EPOLLIN | EPOLLRDNORM;
 
-	if (stcp_rust_is_connected(ssk->rust_ctx) > 0)
-		mask |= EPOLLOUT | EPOLLWRNORM;
+	if (stcp_rust_is_connected(ssk->rust_ctx) > 0) {
+		if (ssk->carrier &&
+		    stcp_carrier_get_kind(ssk->carrier) == STCP_CARRIER_UDP) {
+			int ready = stcp_rust_can_send(ssk->rust_ctx, 1);
+
+			if (ready > 0)
+				mask |= EPOLLOUT | EPOLLWRNORM;
+			else if (ready < 0)
+				mask |= EPOLLERR;
+		} else {
+			mask |= EPOLLOUT | EPOLLWRNORM;
+		}
+	}
 
 	return mask;
 }

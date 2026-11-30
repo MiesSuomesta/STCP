@@ -126,3 +126,18 @@ void stcp_carrier_shutdown(
 
 /* Hot-path diagnostics are disabled by default to avoid printk/netconsole backpressure. */
 extern bool stcp_verbose_debug;
+
+/* Cumulative module-wide TCP RX diagnostic counters. */
+struct stcp_rx_perf {
+    u64 rx_calls;
+    u64 rx_bytes;
+    u64 rx_allowance_calls;
+    u64 rx_allowance_zero;
+    u64 rx_allowance_ns;
+    u64 rx_wait_ns;
+    u64 rx_callback_calls;
+    u64 rx_callback_ns;
+    u64 rx_callback_max_ns;
+};
+void stcp_rx_perf_snapshot(struct stcp_rx_perf *out);
+

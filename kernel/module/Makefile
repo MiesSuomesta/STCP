@@ -30,7 +30,7 @@ STCP_HAVE_SOCKADDR_UNSIZED := 0
 
 ifeq ($(PLATFORM),host)
     ARCH ?= x86_64
-    LLVM ?= 0
+    LLVM ?= $(shell grep -qs "^CONFIG_CC_IS_CLANG=y$$" "$(KDIR)/.config" "$(KDIR)/include/config/auto.conf" && echo 1 || echo 0)
     RUST_TARGET ?= x86_64-unknown-none
     RUSTFLAGS_KERNEL := \
 	-C relocation-model=static \
@@ -53,13 +53,12 @@ ifeq ($(PLATFORM),host)
 else ifeq ($(PLATFORM),rpi)
     ARCH := arm64
     CROSS_COMPILE ?= aarch64-linux-gnu-
-    RUST_TARGET ?= aarch64-unknown-none
+    RUST_TARGET ?= aarch64-unknown-none-softfloat
     RUSTFLAGS_KERNEL := \
 	-C relocation-model=static \
 	-C code-model=small \
 	-C panic=abort \
-	-C force-frame-pointers=yes \
-	-C target-feature=-neon
+	-C force-frame-pointers=yes
     AR_TOOL ?= $(if $(CROSS_COMPILE),$(CROSS_COMPILE)ar,ar)
     NM_TOOL ?= $(if $(CROSS_COMPILE),$(CROSS_COMPILE)nm,nm)
     LD_TOOL ?= $(if $(CROSS_COMPILE),$(CROSS_COMPILE)ld,ld)
@@ -83,7 +82,9 @@ STCP_HAVE_BIND_SOCKADDR_UNSIZED := $(shell \
 STCP_HAVE_SOCKADDR_UNSIZED := $(shell \
     sed -n '/(\*connect)/,+3p' "$(KDIR)/include/linux/net.h" 2>/dev/null | \
     grep -q 'struct sockaddr_unsized' && echo 1 || echo 0)
-KBUILD_STCP_ARGS := STCP_HAVE_SOCKADDR_UNSIZED=$(STCP_HAVE_SOCKADDR_UNSIZED) STCP_HAVE_BIND_SOCKADDR_UNSIZED=$(STCP_HAVE_BIND_SOCKADDR_UNSIZED)
+STCP_HAVE_PROC_SHOW := $(shell grep -Fq '(*proc_show)' "$(KDIR)/include/linux/proc_fs.h" && echo 1 || echo 0)
+
+KBUILD_STCP_ARGS := STCP_HAVE_PROC_SHOW=$(STCP_HAVE_PROC_SHOW) STCP_HAVE_SOCKADDR_UNSIZED=$(STCP_HAVE_SOCKADDR_UNSIZED) STCP_HAVE_BIND_SOCKADDR_UNSIZED=$(STCP_HAVE_BIND_SOCKADDR_UNSIZED)
 
 KERNEL_RELEASE := $(shell $(MAKE) -sC "$(KDIR)" kernelrelease 2>/dev/null || uname -r)
 KERNEL_RUNNING_RELEASE := $(shell uname -r)
@@ -101,6 +102,7 @@ rpi:
 show-config:
 	@echo "PLATFORM=$(PLATFORM)"
 	@echo "KDIR=$(KDIR)"
+	@echo "LLVM=$(LLVM)"
 	@echo "ARCH=$(ARCH)"
 	@echo "CROSS_COMPILE=$(CROSS_COMPILE)"
 	@echo "RUST_TARGET=$(RUST_TARGET)"

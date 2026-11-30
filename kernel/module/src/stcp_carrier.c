@@ -23,6 +23,7 @@
 #include <linux/tcp.h>
 
 #include "stcp_carrier.h"
+#include <linux/ktime.h>
 #include "stcp_kernel_compat.h"
 #include "stcp_test.h"
 
@@ -30,6 +31,45 @@
 #define STCP_CARRIER_UDP_RX_BUFFER_SIZE (64 * 1024)
 #define STCP_TCP_SOCKET_BUFFER_SIZE (16 * 1024 * 1024)
 #define STCP_UDP_SOCKET_BUFFER_SIZE (16 * 1024 * 1024)
+
+
+/* Always-on, module-wide TCP receive metrics. No RX-path logging or locks. */
+static atomic64_t perf_rx_calls = ATOMIC64_INIT(0);
+static atomic64_t perf_rx_bytes = ATOMIC64_INIT(0);
+static atomic64_t perf_rx_allowance_calls = ATOMIC64_INIT(0);
+static atomic64_t perf_rx_allowance_zero = ATOMIC64_INIT(0);
+static atomic64_t perf_rx_allowance_ns = ATOMIC64_INIT(0);
+static atomic64_t perf_rx_wait_ns = ATOMIC64_INIT(0);
+static atomic64_t perf_rx_callback_calls = ATOMIC64_INIT(0);
+static atomic64_t perf_rx_callback_ns = ATOMIC64_INIT(0);
+static atomic64_t perf_rx_callback_max_ns = ATOMIC64_INIT(0);
+
+static void stcp_rx_perf_record_max(u64 duration)
+{
+    s64 old = atomic64_read(&perf_rx_callback_max_ns);
+
+    while (duration > (u64)old) {
+        s64 seen = atomic64_cmpxchg(&perf_rx_callback_max_ns, old, (s64)duration);
+        if (seen == old)
+            break;
+        old = seen;
+    }
+}
+
+void stcp_rx_perf_snapshot(struct stcp_rx_perf *out)
+{
+    if (!out)
+        return;
+    out->rx_calls = atomic64_read(&perf_rx_calls);
+    out->rx_bytes = atomic64_read(&perf_rx_bytes);
+    out->rx_allowance_calls = atomic64_read(&perf_rx_allowance_calls);
+    out->rx_allowance_zero = atomic64_read(&perf_rx_allowance_zero);
+    out->rx_allowance_ns = atomic64_read(&perf_rx_allowance_ns);
+    out->rx_wait_ns = atomic64_read(&perf_rx_wait_ns);
+    out->rx_callback_calls = atomic64_read(&perf_rx_callback_calls);
+    out->rx_callback_ns = atomic64_read(&perf_rx_callback_ns);
+    out->rx_callback_max_ns = atomic64_read(&perf_rx_callback_max_ns);
+}
 
 bool stcp_verbose_debug;
 module_param_named(verbose_debug, stcp_verbose_debug, bool, 0644);
@@ -100,6 +140,12 @@ extern int stcp_rust_carrier_receive_from(
 );
 
 extern ssize_t stcp_rust_rx_allowance(void *ctx, size_t maximum);
+
+u64 stcp_diag_now_ns(void);
+u64 stcp_diag_now_ns(void)
+{
+    return ktime_get_ns();
+}
 
 u64 stcp_kernel_monotonic_ms(void);
 u64 stcp_kernel_monotonic_ms(void)
@@ -251,7 +297,7 @@ static bool stcp_carrier_stop_root(struct stcp_carrier *carrier)
 	if (!carrier || carrier->parent)
 		return false;
 
-	pr_err("stcp-lifetime: CARRIER-STOP-ENTER cid=%llu carrier=%px ctx=%px owner=%px receiver=%px rx_active=%d stopping=%d stopped=%d pid=%d comm=%s\n",
+	no_printk("stcp-lifetime: CARRIER-STOP-ENTER cid=%llu carrier=%px ctx=%px owner=%px receiver=%px rx_active=%d stopping=%d stopped=%d pid=%d comm=%s\n",
 	       READ_ONCE(carrier->debug_id), carrier, READ_ONCE(carrier->rust_ctx),
 	       READ_ONCE(carrier->owner), READ_ONCE(carrier->receiver),
 	       atomic_read(&carrier->rx_callbacks), READ_ONCE(carrier->stopping),
@@ -318,7 +364,7 @@ static bool stcp_carrier_stop_root(struct stcp_carrier *carrier)
 	mutex_unlock(&carrier->lifecycle_lock);
 
 	complete_all(&carrier->stop_done);
-	pr_err("stcp-lifetime: CARRIER-STOP-EXIT cid=%llu carrier=%px ctx=%px owner=%px rx_active=%d stopped=%d pid=%d comm=%s\n",
+	no_printk("stcp-lifetime: CARRIER-STOP-EXIT cid=%llu carrier=%px ctx=%px owner=%px rx_active=%d stopped=%d pid=%d comm=%s\n",
 	       READ_ONCE(carrier->debug_id), carrier, READ_ONCE(carrier->rust_ctx),
 	       READ_ONCE(carrier->owner), atomic_read(&carrier->rx_callbacks),
 	       READ_ONCE(carrier->stopped), current->pid, current->comm);
@@ -444,13 +490,22 @@ static int stcp_receiver_thread(void *argument)
 		int ret;
 
         if (carrier->kind == STCP_CARRIER_TCP && READ_ONCE(carrier->rust_ctx)) {
+            u64 allowance_start = ktime_get_ns();
             ssize_t allowed = stcp_rust_rx_allowance(READ_ONCE(carrier->rust_ctx), buffer_size);
+            atomic64_inc(&perf_rx_allowance_calls);
+            atomic64_add(ktime_get_ns() - allowance_start, &perf_rx_allowance_ns);
             if (allowed < 0) {
                 stcp_carrier_record_terminal_error(carrier, (int)allowed);
                 while (!kthread_should_stop()) schedule_timeout_interruptible(HZ / 10 ?: 1);
                 break;
             }
-            if (!allowed) { schedule_timeout_interruptible(msecs_to_jiffies(10) ?: 1); continue; }
+            if (!allowed) {
+                u64 wait_start = ktime_get_ns();
+                atomic64_inc(&perf_rx_allowance_zero);
+                schedule_timeout_interruptible(msecs_to_jiffies(10) ?: 1);
+                atomic64_add(ktime_get_ns() - wait_start, &perf_rx_wait_ns);
+                continue;
+            }
             vector.iov_len = (size_t)allowed;
         }
 		memset(&peer, 0, sizeof(peer));
@@ -517,6 +572,10 @@ static int stcp_receiver_thread(void *argument)
 		}
 
 		received_len = ret;
+                if (carrier->kind == STCP_CARRIER_TCP) {
+                    atomic64_inc(&perf_rx_calls);
+                    atomic64_add(received_len, &perf_rx_bytes);
+                }
 
 		if (peer.ss_family == AF_INET) {
 			struct sockaddr_in *sin = (struct sockaddr_in *)&peer;
@@ -531,7 +590,7 @@ static int stcp_receiver_thread(void *argument)
 			int active = atomic_inc_return(&carrier->rx_callbacks);
 
 			if (READ_ONCE(stcp_verbose_debug))
-			pr_err("stcp-lifetime: RX-CB-ENTER cid=%llu carrier=%px ctx=%px owner=%px stopped=%d stopping=%d destroy=%d active=%d len=%zd pid=%d comm=%s\n",
+			no_printk("stcp-lifetime: RX-CB-ENTER cid=%llu carrier=%px ctx=%px owner=%px stopped=%d stopping=%d destroy=%d active=%d len=%zd pid=%d comm=%s\n",
 			       READ_ONCE(carrier->debug_id), carrier, callback_ctx,
 			       callback_owner, READ_ONCE(carrier->stopped),
 			       READ_ONCE(carrier->stopping), READ_ONCE(carrier->destroy_started),
@@ -545,7 +604,17 @@ static int stcp_receiver_thread(void *argument)
 
             if (callback_ctx) {
                 do {
-                    ret = stcp_rust_carrier_receive_from(callback_ctx, buffer, (size_t)received_len, peer_addr, peer_port);
+                    if (carrier->kind == STCP_CARRIER_TCP) {
+                         u64 callback_start = ktime_get_ns();
+                         u64 callback_elapsed;
+                         ret = stcp_rust_carrier_receive_from(callback_ctx, buffer, (size_t)received_len, peer_addr, peer_port);
+                         callback_elapsed = ktime_get_ns() - callback_start;
+                         atomic64_inc(&perf_rx_callback_calls);
+                         atomic64_add(callback_elapsed, &perf_rx_callback_ns);
+                         stcp_rx_perf_record_max(callback_elapsed);
+                     } else {
+                         ret = stcp_rust_carrier_receive_from(callback_ctx, buffer, (size_t)received_len, peer_addr, peer_port);
+                     }
                     if (carrier->kind != STCP_CARRIER_TCP || ret != -ENOMEM || kthread_should_stop()) break;
                     schedule_timeout_interruptible(msecs_to_jiffies(10) ?: 1);
                 } while (!kthread_should_stop());
@@ -553,7 +622,7 @@ static int stcp_receiver_thread(void *argument)
 
 			active = atomic_dec_return(&carrier->rx_callbacks);
 			if (READ_ONCE(stcp_verbose_debug))
-			pr_err("stcp-lifetime: RX-CB-EXIT cid=%llu carrier=%px ctx_now=%px owner_now=%px active=%d ret=%d pid=%d comm=%s\n",
+			no_printk("stcp-lifetime: RX-CB-EXIT cid=%llu carrier=%px ctx_now=%px owner_now=%px active=%d ret=%d pid=%d comm=%s\n",
 			       READ_ONCE(carrier->debug_id), carrier,
 			       READ_ONCE(carrier->rust_ctx), READ_ONCE(carrier->owner),
 			       active, ret, current->pid, current->comm);
@@ -873,7 +942,7 @@ void stcp_carrier_destroy(struct stcp_carrier *carrier)
 		return;
 
 	WRITE_ONCE(carrier->destroy_started, true);
-	pr_err("stcp-lifetime: CARRIER-DESTROY cid=%llu carrier=%px parent=%px ctx=%px owner=%px receiver=%px rx_active=%d pid=%d comm=%s\n",
+	no_printk("stcp-lifetime: CARRIER-DESTROY cid=%llu carrier=%px parent=%px ctx=%px owner=%px receiver=%px rx_active=%d pid=%d comm=%s\n",
 	       READ_ONCE(carrier->debug_id), carrier, READ_ONCE(carrier->parent),
 	       READ_ONCE(carrier->rust_ctx), READ_ONCE(carrier->owner),
 	       READ_ONCE(carrier->receiver), atomic_read(&carrier->rx_callbacks),

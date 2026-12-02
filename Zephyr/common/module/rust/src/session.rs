@@ -204,7 +204,7 @@ fn update_rtt_estimator(inner: &mut crate::state::ContextInner, sample_ms: u32) 
 fn reset_reliability(inner: &mut crate::state::ContextInner) {
     inner.srtt_ms = None;
     inner.rttvar_ms = 0;
-    inner.rto_ms = STCP_INITIAL_RTO_MS;
+    inner.rto_ms = initial_rto_ms();
     inner.last_ack_sent = None;
     inner.rx_frames_since_ack = 0;
     inner.stats = crate::state::ReliabilityStats::new();
@@ -1545,7 +1545,7 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
                 continue;
             }
 
-            if pending.retries >= STCP_MAX_RETRIES {
+            if pending.retries >= max_retries() {
                 timed_out = true;
                 break;
             }

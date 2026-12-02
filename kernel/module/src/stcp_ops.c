@@ -30,10 +30,21 @@
 extern int stcp_rust_peer_public_key_ready(void *ctx);
 
 #define STCP_IO_BUFFER_MAX (2 * 1024 * 1024)
-#define STCP_CONNECT_TIMEOUT_MS 5000
-#define STCP_SEND_READY_TIMEOUT_MS 5000
+static unsigned int connect_timeout_ms = 5000;
+module_param(connect_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(connect_timeout_ms, "STCP connect and handshake timeout in milliseconds");
+static unsigned int send_ready_timeout_ms = 5000;
+module_param(send_ready_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(send_ready_timeout_ms, "STCP send readiness timeout in milliseconds");
 #define STCP_CLOSE_DRAIN_TIMEOUT_MS 750
 #define STCP_CLOSE_FIN_TIMEOUT_MS 1250
+
+static unsigned int close_drain_timeout_ms = STCP_CLOSE_DRAIN_TIMEOUT_MS;
+static unsigned int close_fin_timeout_ms = STCP_CLOSE_FIN_TIMEOUT_MS;
+module_param(close_drain_timeout_ms, uint, 0644);
+module_param(close_fin_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(close_drain_timeout_ms, "TCP close drain wait in ms (effective range 1..600000)");
+MODULE_PARM_DESC(close_fin_timeout_ms, "TCP FIN ACK wait in ms (effective range 1..600000)");
 
 static int stcp_refresh_auto_compression_level(struct stcp_sock *ssk)
 {
@@ -310,8 +321,8 @@ static int stcp_release(struct socket *sock)
 	if (READ_ONCE(ssk->carrier))
 		stcp_carrier_graceful_close(
 			READ_ONCE(ssk->carrier),
-			STCP_CLOSE_DRAIN_TIMEOUT_MS,
-			STCP_CLOSE_FIN_TIMEOUT_MS
+			clamp_t(unsigned int, READ_ONCE(close_drain_timeout_ms), 1, 600000),
+			clamp_t(unsigned int, READ_ONCE(close_fin_timeout_ms), 1, 600000)
 		);
 
 	/* Detach pointers exactly once, including concurrent error teardown. */
@@ -618,7 +629,7 @@ static int stcp_connect(
 	stcp_start_retransmit_work(ssk);
 
 	ssk->connect_deadline = jiffies +
-		msecs_to_jiffies(STCP_CONNECT_TIMEOUT_MS);
+		msecs_to_jiffies(READ_ONCE(connect_timeout_ms));
 
 	if (flags & O_NONBLOCK) {
 		ret = stcp_carrier_last_error(ssk->carrier);
@@ -898,7 +909,7 @@ static int stcp_accept(
 			stcp_rust_connection_id(child->rust_ctx) != 0 ||
 			stcp_rust_peer_public_key_ready(child->rust_ctx) > 0 ||
 			stcp_carrier_last_error(child->carrier) != 0,
-			msecs_to_jiffies(STCP_CONNECT_TIMEOUT_MS)
+			msecs_to_jiffies(READ_ONCE(connect_timeout_ms))
 		);
 		pr_emerg("stcp-xconnect: A13 connection-id-wait-exit ret=%d cid=%llu peer_key_ready=%d terminal=%d\n",
 			ret, (unsigned long long)stcp_rust_connection_id(child->rust_ctx),
@@ -956,7 +967,7 @@ static int stcp_accept(
 		child->recv_wq,
 		stcp_rust_is_connected(child->rust_ctx) > 0 ||
 		stcp_carrier_last_error(child->carrier) != 0,
-		msecs_to_jiffies(STCP_CONNECT_TIMEOUT_MS)
+		msecs_to_jiffies(READ_ONCE(connect_timeout_ms))
 	);
 	pr_emerg("stcp-xconnect: A17 handshake-wait-exit ret=%d connected=%d terminal=%d\n",
 		ret, stcp_rust_is_connected(child->rust_ctx),
@@ -1064,7 +1075,7 @@ static int stcp_sendmsg(
 				/* Terminal errno also ends the wait; retry send to
                  * preserve the error and normal partial-write handling. */
                 stcp_rust_can_send(ssk->rust_ctx, chunk) != 0,
-				msecs_to_jiffies(STCP_SEND_READY_TIMEOUT_MS)
+				msecs_to_jiffies(READ_ONCE(send_ready_timeout_ms))
 			);
 			stcp_diag_wait_record(ktime_get_ns() - wait_start);
 			if (wait_ret < 0) {

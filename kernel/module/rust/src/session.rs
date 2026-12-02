@@ -235,13 +235,32 @@ fn udp_send_window() -> usize {
 const STCP_ACK_EVERY_FRAMES: u8 = 4;
 
 const STCP_MAX_RETRANSMIT_PER_TICK: usize = 4;
-const STCP_INITIAL_RTO_MS: u32 = 1_000;
 const STCP_MIN_RTO_MS: u32 = 20;
-const STCP_MAX_RTO_MS: u32 = 30_000;
-const STCP_MAX_RETRIES: u8 = 8;
+unsafe extern "C" {
+    fn stcp_get_retransmit_initial_rto_ms() -> u32;
+    fn stcp_get_retransmit_min_rto_ms() -> u32;
+    fn stcp_get_retransmit_pacing_ms() -> u32;
+    fn stcp_get_retransmit_batch_limit() -> u32;
+    fn stcp_get_retransmit_max_rto_ms() -> u32;
+    fn stcp_get_retransmit_max_retries() -> u32;
+}
+
+fn max_rto_ms() -> u32 {
+    unsafe { stcp_get_retransmit_max_rto_ms() }.clamp(STCP_MIN_RTO_MS, 600_000)
+}
+
+fn initial_rto_ms() -> u32 {
+    clamp_rto(unsafe { stcp_get_retransmit_initial_rto_ms() })
+}
+
+fn max_retries() -> u8 {
+    unsafe { stcp_get_retransmit_max_retries() }.clamp(1, 64) as u8
+}
 
 fn clamp_rto(ms: u32) -> u32 {
-    ms.clamp(STCP_MIN_RTO_MS, STCP_MAX_RTO_MS)
+    let max = max_rto_ms();
+    let min = unsafe { stcp_get_retransmit_min_rto_ms() }.clamp(STCP_MIN_RTO_MS, max);
+    ms.clamp(min, max)
 }
 
 fn update_rtt_estimator(inner: &mut crate::state::ContextInner, sample_ms: u32) {
@@ -269,9 +288,10 @@ fn update_rtt_estimator(inner: &mut crate::state::ContextInner, sample_ms: u32) 
 fn reset_reliability(inner: &mut crate::state::ContextInner) {
     inner.srtt_ms = None;
     inner.rttvar_ms = 0;
-    inner.rto_ms = STCP_INITIAL_RTO_MS;
+    inner.rto_ms = initial_rto_ms();
     inner.last_ack_sent = None;
     inner.rx_frames_since_ack = 0;
+    inner.last_retransmit_batch_ms = None;
     inner.stats = crate::state::ReliabilityStats::new();
 }
 
@@ -1919,6 +1939,14 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
 
         let now_ms = crate::rx_policy::now_ms();
 
+        let pacing_ms = u64::from(unsafe { stcp_get_retransmit_pacing_ms() });
+        let paced = pacing_ms != 0 && inner.last_retransmit_batch_ms
+            .map(|last| now_ms.saturating_sub(last) < pacing_ms).unwrap_or(false);
+        let batch_limit = if pacing_ms != 0 { 1 } else {
+            (unsafe { stcp_get_retransmit_batch_limit() } as usize)
+                .clamp(1, STCP_MAX_RETRANSMIT_PER_TICK)
+        };
+
         for pending in &mut inner.pending_frames {
             let elapsed_ms = now_ms.saturating_sub(pending.last_sent_ms);
 
@@ -1926,7 +1954,7 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
                 continue;
             }
 
-            if pending.retries >= STCP_MAX_RETRIES {
+            if pending.retries >= max_retries() {
                 timed_out_sequence = pending.sequence;
                 timed_out_retries = pending.retries;
                 timed_out = true;
@@ -1936,7 +1964,7 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
             /* Never retransmit the entire window in one timer callback. A
              * delayed cumulative ACK previously made hundreds of frames fire
              * together, congesting loopback UDP and delaying the ACK further. */
-            if retransmit_len >= STCP_MAX_RETRANSMIT_PER_TICK {
+            if paced || retransmit_len >= batch_limit {
                 continue;
             }
 
@@ -1951,12 +1979,16 @@ pub fn tick(ctx: &StcpContext) -> Result<bool, StcpError> {
              */
             pending.rto_ms = pending.rto_ms
                 .saturating_mul(2)
-                .min(STCP_MAX_RTO_MS)
+                .min(max_rto_ms())
                 .max(1);
 
             retransmitted_count = retransmitted_count.saturating_add(1);
             retransmit[retransmit_len] = Some(pending.bytes.clone());
             retransmit_len += 1;
+        }
+
+        if retransmit_len != 0 {
+            inner.last_retransmit_batch_ms = Some(now_ms);
         }
 
         inner.stats.retransmitted_frames = inner

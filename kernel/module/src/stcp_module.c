@@ -81,6 +81,145 @@ unsigned int stcp_get_send_window(void)
 	return READ_ONCE(stcp_send_window);
 }
 
+/* Change retransmission policy only between connections. */
+static unsigned int retransmit_initial_rto_ms = 1000;
+static int set_retransmit_initial_rto_ms(const char *val, const struct kernel_param *kp)
+{
+    unsigned int value;
+    int ret = kstrtouint(val, 0, &value);
+    if (ret)
+        return ret;
+    if (value < 20 || value > 600000)
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, value);
+    return 0;
+}
+static const struct kernel_param_ops retransmit_initial_rto_ms_ops = {
+    .set = set_retransmit_initial_rto_ms, .get = param_get_uint,
+};
+module_param_cb(retransmit_initial_rto_ms, &retransmit_initial_rto_ms_ops, &retransmit_initial_rto_ms, 0644);
+MODULE_PARM_DESC(retransmit_initial_rto_ms, "STCP UDP retransmit_initial_rto_ms; change between connections");
+unsigned int stcp_get_retransmit_initial_rto_ms(void);
+unsigned int stcp_get_retransmit_initial_rto_ms(void)
+{
+    return READ_ONCE(retransmit_initial_rto_ms);
+}
+
+static unsigned int retransmit_max_rto_ms = 30000;
+static int set_retransmit_max_rto_ms(const char *val, const struct kernel_param *kp)
+{
+    unsigned int value;
+    int ret = kstrtouint(val, 0, &value);
+    if (ret)
+        return ret;
+    if (value < 20 || value > 600000)
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, value);
+    return 0;
+}
+static const struct kernel_param_ops retransmit_max_rto_ms_ops = {
+    .set = set_retransmit_max_rto_ms, .get = param_get_uint,
+};
+module_param_cb(retransmit_max_rto_ms, &retransmit_max_rto_ms_ops, &retransmit_max_rto_ms, 0644);
+MODULE_PARM_DESC(retransmit_max_rto_ms, "STCP UDP retransmit_max_rto_ms; change between connections");
+unsigned int stcp_get_retransmit_max_rto_ms(void);
+unsigned int stcp_get_retransmit_max_rto_ms(void)
+{
+    return READ_ONCE(retransmit_max_rto_ms);
+}
+
+static unsigned int retransmit_max_retries = 8;
+static int set_retransmit_max_retries(const char *val, const struct kernel_param *kp)
+{
+    unsigned int value;
+    int ret = kstrtouint(val, 0, &value);
+    if (ret)
+        return ret;
+    if (value < 1 || value > 64)
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, value);
+    return 0;
+}
+static const struct kernel_param_ops retransmit_max_retries_ops = {
+    .set = set_retransmit_max_retries, .get = param_get_uint,
+};
+module_param_cb(retransmit_max_retries, &retransmit_max_retries_ops, &retransmit_max_retries, 0644);
+MODULE_PARM_DESC(retransmit_max_retries, "STCP UDP retransmit_max_retries; change between connections");
+unsigned int stcp_get_retransmit_max_retries(void);
+unsigned int stcp_get_retransmit_max_retries(void)
+{
+    return READ_ONCE(retransmit_max_retries);
+}
+
+static unsigned int retransmit_min_rto_ms = 20;
+static int set_retransmit_min_rto_ms(const char *val, const struct kernel_param *kp)
+{
+    unsigned int value;
+    int ret = kstrtouint(val, 0, &value);
+    if (ret)
+        return ret;
+    if (value < 20 || value > 600000)
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, value);
+    return 0;
+}
+static const struct kernel_param_ops retransmit_min_rto_ms_ops = {
+    .set = set_retransmit_min_rto_ms, .get = param_get_uint,
+};
+module_param_cb(retransmit_min_rto_ms, &retransmit_min_rto_ms_ops, &retransmit_min_rto_ms, 0644);
+MODULE_PARM_DESC(retransmit_min_rto_ms, "STCP UDP retransmit_min_rto_ms; change between connections");
+unsigned int stcp_get_retransmit_min_rto_ms(void);
+unsigned int stcp_get_retransmit_min_rto_ms(void)
+{
+    return READ_ONCE(retransmit_min_rto_ms);
+}
+
+static unsigned int retransmit_pacing_ms = 0;
+static int set_retransmit_pacing_ms(const char *val, const struct kernel_param *kp)
+{
+    unsigned int value;
+    int ret = kstrtouint(val, 0, &value);
+    if (ret)
+        return ret;
+    if (value > 600000)
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, value);
+    return 0;
+}
+static const struct kernel_param_ops retransmit_pacing_ms_ops = {
+    .set = set_retransmit_pacing_ms, .get = param_get_uint,
+};
+module_param_cb(retransmit_pacing_ms, &retransmit_pacing_ms_ops, &retransmit_pacing_ms, 0644);
+MODULE_PARM_DESC(retransmit_pacing_ms, "STCP UDP retransmit_pacing_ms; change between connections");
+unsigned int stcp_get_retransmit_pacing_ms(void);
+unsigned int stcp_get_retransmit_pacing_ms(void)
+{
+    return READ_ONCE(retransmit_pacing_ms);
+}
+
+static unsigned int retransmit_batch_limit = 4;
+static int set_retransmit_batch_limit(const char *val, const struct kernel_param *kp)
+{
+    unsigned int value;
+    int ret = kstrtouint(val, 0, &value);
+    if (ret)
+        return ret;
+    if (value < 1 || value > 4)
+        return -EINVAL;
+    WRITE_ONCE(*(unsigned int *)kp->arg, value);
+    return 0;
+}
+static const struct kernel_param_ops retransmit_batch_limit_ops = {
+    .set = set_retransmit_batch_limit, .get = param_get_uint,
+};
+module_param_cb(retransmit_batch_limit, &retransmit_batch_limit_ops, &retransmit_batch_limit, 0644);
+MODULE_PARM_DESC(retransmit_batch_limit, "STCP UDP retransmit_batch_limit; change between connections");
+unsigned int stcp_get_retransmit_batch_limit(void);
+unsigned int stcp_get_retransmit_batch_limit(void)
+{
+    return READ_ONCE(retransmit_batch_limit);
+}
+
 static atomic_t drop_budget = ATOMIC_INIT(0);
 static atomic_t duplicate_budget = ATOMIC_INIT(0);
 static atomic_t reorder_budget = ATOMIC_INIT(0);

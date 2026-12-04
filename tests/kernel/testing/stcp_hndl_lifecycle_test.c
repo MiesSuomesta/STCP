@@ -15,7 +15,7 @@
 struct stats { uint64_t lt,lr,ht,hr,tc,rc,lh,hh; };
 _Static_assert(sizeof(struct stats)==64,"ABI");
 static void check(int ok,const char *s){if(!ok){fprintf(stderr,"FAIL %s errno=%d (%s)\n",s,errno,strerror(errno));exit(1);}}
-static int sock(int proto){int fd=socket(45,SOCK_STREAM,proto);check(fd>=0,"socket");return fd;}
+static int sock(int proto){int fd=socket(45,proto==254?SOCK_DGRAM:SOCK_STREAM,253);check(fd>=0,"socket");return fd;}
 static void readmode(int fd,int expected){int v=-1;socklen_t n=sizeof v;check(getsockopt(fd,SOL_STCP,HNDL,&v,&n)==0 && n==sizeof v && v==expected,"mode readback");}
 static void setmode(int fd,int v){check(setsockopt(fd,SOL_STCP,HNDL,&v,sizeof v)==0,"set mode");readmode(fd,v);}
 static struct stats readstats(int fd){struct stats s={0};socklen_t n=sizeof s;check(getsockopt(fd,SOL_STCP,STATS,&s,&n)==0 && n==sizeof s,"stats ABI");return s;}

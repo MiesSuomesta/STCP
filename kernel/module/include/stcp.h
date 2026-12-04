@@ -5,6 +5,8 @@
 #define AF_STCP 45
 #define PF_STCP AF_STCP
 
+#define IPPROTO_STCP       253
+/* Internal Rust carrier identifiers; not public socket protocols. */
 #define STCP_PROTO_DEFAULT 0
 #define STCP_PROTO_TCP     253
 #define STCP_PROTO_UDP     254

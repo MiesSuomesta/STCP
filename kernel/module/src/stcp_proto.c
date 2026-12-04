@@ -16,26 +16,21 @@
 #include "stcp_socket.h"
 #include "stcp_users.h"
 
-static int stcp_protocol_to_carrier(
-	int protocol,
-	enum stcp_carrier_kind *kind
-)
+static int stcp_socket_to_carrier(int type, int protocol,
+                                 enum stcp_carrier_kind *kind)
 {
-	if (!kind)
-		return -EINVAL;
+	if (protocol != IPPROTO_STCP)
+		return -EPROTONOSUPPORT;
 
-	switch (protocol) {
-	case STCP_PROTO_DEFAULT:
-	case STCP_PROTO_TCP:
+	switch (type) {
+	case SOCK_STREAM:
 		*kind = STCP_CARRIER_TCP;
 		return 0;
-
-	case STCP_PROTO_UDP:
+	case SOCK_DGRAM:
 		*kind = STCP_CARRIER_UDP;
 		return 0;
-
 	default:
-		return -EPROTONOSUPPORT;
+		return -ESOCKTNOSUPPORT;
 	}
 }
 
@@ -217,28 +212,7 @@ static int stcp_create(
 	if (!net_eq(net, &init_net))
 		return -EAFNOSUPPORT;
 
-	/*
-	 * Public STCP socket contract:
-	 *
-	 *   STCP-TCP (253): SOCK_STREAM only
-	 *   STCP-UDP (254): SOCK_STREAM legacy ABI OR SOCK_DGRAM native ABI
-	 *
-	 * The carrier is selected from protocol below, not from socket type.
-	 * Keeping SOCK_STREAM+254 preserves the existing SDK/Linux ABI while
-	 * restoring SOCK_DGRAM+254 as documented by FIX-STCP-CROSSHOST-AND-UDP.md.
-	 */
-	if (protocol == STCP_PROTO_UDP) {
-		if (sock->type != SOCK_STREAM && sock->type != SOCK_DGRAM)
-			return -ESOCKTNOSUPPORT;
-	} else {
-		if (sock->type != SOCK_STREAM)
-			return -ESOCKTNOSUPPORT;
-	}
-
-	ret = stcp_protocol_to_carrier(
-		protocol,
-		&carrier_kind
-	);
+	ret = stcp_socket_to_carrier(sock->type, protocol, &carrier_kind);
 	if (ret)
 		return ret;
 
@@ -257,7 +231,7 @@ static int stcp_create(
 		return -ENOMEM;
 
 	sock_init_data(sock, sk);
-	/* Preserve the selected STCP wire protocol for accept/connect paths. */
+	/* Public socket protocol is independent of the Rust carrier ID. */
 	sk->sk_protocol = protocol;
 	sock->ops = &stcp_proto_ops;
 	sock->state = SS_UNCONNECTED;
@@ -306,7 +280,7 @@ static int stcp_create(
 	ssk->compression_level = stcp_compression_get_default_compression_level();
 
 	ret = stcp_rust_create(
-		(u8)protocol,
+		carrier_kind == STCP_CARRIER_UDP ? STCP_PROTO_UDP : STCP_PROTO_TCP,
 		&rust_ctx
 	);
 	if (ret)

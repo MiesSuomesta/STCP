@@ -858,6 +858,7 @@ static int stcp_accept(
 		return PTR_ERR(newsk);
 	}
 
+	newsk->sk_protocol = sock->sk->sk_protocol;
 	child = stcp_sk(newsk);
 	child->rust_ctx = accepted_ctx;
 	child->compression_enabled = listener->compression_enabled;

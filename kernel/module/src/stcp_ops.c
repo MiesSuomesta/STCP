@@ -488,6 +488,20 @@ static int stcp_listen(struct socket *sock, int backlog)
 	);
 }
 
+static int stcp_hndl_handshake(struct stcp_sock *ssk)
+{
+    atomic64_inc(&ssk->hndl_handshake_calls);
+    return stcp_rust_start_handshake(ssk->rust_ctx);
+}
+
+static int stcp_route_handshake(struct stcp_sock *ssk)
+{
+    if (READ_ONCE(ssk->hndl_enabled))
+        return stcp_hndl_handshake(ssk);
+    atomic64_inc(&ssk->legacy_handshake_calls);
+    return stcp_rust_start_handshake(ssk->rust_ctx);
+}
+
 static int stcp_connect(
 	struct socket *sock,
 	stcp_sockaddr_t *addr,
@@ -606,7 +620,7 @@ static int stcp_connect(
 
 	pr_emerg("stcp-xconnect: C06 handshake-start-enter ctx=%px carrier=%px\n",
 		ssk->rust_ctx, ssk->carrier);
-	ret = stcp_rust_start_handshake(ssk->rust_ctx);
+	ret = stcp_route_handshake(ssk);
 	pr_emerg("stcp-xconnect: C07 handshake-start-exit ctx=%px carrier=%px ret=%d\n",
 		ssk->rust_ctx, ssk->carrier, ret);
 	if (ret) {
@@ -848,6 +862,7 @@ static int stcp_accept(
 	child->rust_ctx = accepted_ctx;
 	child->compression_enabled = listener->compression_enabled;
 	child->compression_threshold = listener->compression_threshold;
+	WRITE_ONCE(child->hndl_enabled, READ_ONCE(listener->hndl_enabled));
 	WRITE_ONCE(child->chunk_size, READ_ONCE(listener->chunk_size));
 	child->chunk_auto_percent = READ_ONCE(listener->chunk_auto_percent);
 	child->chunk_auto_min = READ_ONCE(listener->chunk_auto_min);
@@ -934,7 +949,7 @@ static int stcp_accept(
 
 	pr_emerg("stcp-xconnect: A14 handshake-start-enter child=%px ctx=%px carrier=%px external=%d\n",
 		child, child->rust_ctx, child->carrier, external_tcp);
-	ret = stcp_rust_start_handshake(child->rust_ctx);
+	ret = stcp_route_handshake(child);
 	pr_emerg("stcp-xconnect: A15 handshake-start-exit ret=%d child=%px ctx=%px carrier=%px cid=%llu\n",
 		ret, child, child->rust_ctx, child->carrier,
 		(unsigned long long)stcp_rust_connection_id(child->rust_ctx));
@@ -1018,6 +1033,21 @@ static void stcp_diag_wait_record(u64 ns)
         ;
 }
 
+/* Phase 1 pass-through hooks. No cryptographic or wire changes. */
+static ssize_t stcp_hndl_send(struct stcp_sock *ssk, const u8 *buf,
+                              size_t len, int flags)
+{
+    atomic64_inc(&ssk->hndl_tx_calls);
+    return stcp_rust_send(ssk->rust_ctx, buf, len, flags);
+}
+
+static ssize_t stcp_hndl_recv(struct stcp_sock *ssk, u8 *buf,
+                              size_t len, int flags)
+{
+    atomic64_inc(&ssk->hndl_rx_calls);
+    return stcp_rust_recv(ssk->rust_ctx, buf, len, flags);
+}
+
 static int stcp_sendmsg(
 	struct socket *sock,
 	struct msghdr *msg,
@@ -1055,6 +1085,7 @@ static int stcp_sendmsg(
 		size_t limit = configured ? configured : min_t(size_t, upper, max_t(size_t, lower, target));
 		size_t chunk = min_t(size_t, len - total, min_t(size_t, limit, STCP_IO_BUFFER_MAX));
 		int wait_ret;
+		bool hndl = READ_ONCE(ssk->hndl_enabled);
 		u64 wait_start;
 
 		ret = stcp_ensure_io_buffer(
@@ -1073,8 +1104,8 @@ static int stcp_sendmsg(
 
 
 		for (;;) {
-			ret = stcp_rust_send(ssk->rust_ctx, buffer, chunk,
-						 msg->msg_flags);
+			ret = hndl ? stcp_hndl_send(ssk, buffer, chunk, msg->msg_flags) :
+                stcp_rust_send(ssk->rust_ctx, buffer, chunk, msg->msg_flags);
 			if (ret != -EAGAIN)
 				break;
 			if (msg->msg_flags & MSG_DONTWAIT)
@@ -1105,6 +1136,7 @@ static int stcp_sendmsg(
 		}
 		if (!ret)
 			break;
+		atomic64_add(ret, hndl ? &ssk->hndl_tx_bytes : &ssk->legacy_tx_bytes);
 		total += ret;
 		if ((size_t)ret < chunk)
 			break;
@@ -1126,6 +1158,7 @@ static int stcp_recvmsg(
 	u8 *buffer;
 	ssize_t ret;
 	int wait_ret;
+	bool hndl;
 
 	if (unlikely(stcp_lifetime_debug))
 		stcp_debug_socket_state("recvmsg-enter", sock);
@@ -1171,12 +1204,9 @@ static int stcp_recvmsg(
 	buffer = ssk->rx_buffer;
 
 	for (;;) {
-		ret = stcp_rust_recv(
-			ssk->rust_ctx,
-			buffer,
-			len,
-			flags
-		);
+		hndl = READ_ONCE(ssk->hndl_enabled);
+        ret = hndl ? stcp_hndl_recv(ssk, buffer, len, flags) :
+            stcp_rust_recv(ssk->rust_ctx, buffer, len, flags);
 
 
 		if (ret != -EAGAIN)
@@ -1201,6 +1231,8 @@ static int stcp_recvmsg(
 	    copy_to_iter(buffer, ret, &msg->msg_iter) != ret)
 		ret = -EFAULT;
 
+	if (ret > 0 && !(flags & MSG_PEEK))
+		atomic64_add(ret, hndl ? &ssk->hndl_rx_bytes : &ssk->legacy_rx_bytes);
 	mutex_unlock(&ssk->rx_lock);
 	if (READ_ONCE(stcp_verbose_debug))
 	no_printk("stcp-debug: recvmsg-exit sock=%px sk=%px ssk=%px ctx=%px carrier=%px "
@@ -1305,6 +1337,11 @@ static int stcp_setsockopt(
 		return -EINVAL;
 
 	switch (optname) {
+	case STCP_SO_HNDL:
+		if (value != 0 && value != 1)
+			return -EINVAL;
+		WRITE_ONCE(ssk->hndl_enabled, value != 0);
+		return 0;
 	case STCP_SO_CHUNK_AUTO_PERCENT:
 		if (value < 1 || value > 100)
 			return -EINVAL;
@@ -1393,7 +1430,25 @@ static int stcp_getsockopt(
 		return -EFAULT;
 	ssk = stcp_sk(sock->sk);
 
-	if (optname == STCP_SO_COMPRESSION_STATS) {
+	if (optname == STCP_SO_HNDL_STATS) {
+        struct stcp_hndl_stats stats;
+        if (len < sizeof(stats))
+            return -EINVAL;
+        stats.legacy_tx_bytes = atomic64_read(&ssk->legacy_tx_bytes);
+        stats.legacy_rx_bytes = atomic64_read(&ssk->legacy_rx_bytes);
+        stats.hndl_tx_bytes = atomic64_read(&ssk->hndl_tx_bytes);
+        stats.hndl_rx_bytes = atomic64_read(&ssk->hndl_rx_bytes);
+        stats.hndl_tx_calls = atomic64_read(&ssk->hndl_tx_calls);
+        stats.hndl_rx_calls = atomic64_read(&ssk->hndl_rx_calls);
+        stats.legacy_handshake_calls = atomic64_read(&ssk->legacy_handshake_calls);
+        stats.hndl_handshake_calls = atomic64_read(&ssk->hndl_handshake_calls);
+        if (copy_to_user(optval, &stats, sizeof(stats)) ||
+            put_user(sizeof(stats), optlen))
+            return -EFAULT;
+        return 0;
+    }
+
+    if (optname == STCP_SO_COMPRESSION_STATS) {
 		if (len < sizeof(compression_stats))
 			return -EINVAL;
 		ret = stcp_rust_get_compression_stats(ssk->rust_ctx, &compression_stats);
@@ -1423,6 +1478,9 @@ static int stcp_getsockopt(
 		return -EINVAL;
 
 	switch (optname) {
+	case STCP_SO_HNDL:
+		value = READ_ONCE(ssk->hndl_enabled);
+		break;
 	case STCP_SO_CHUNK_AUTO_PERCENT:
 		value = (int)READ_ONCE(ssk->chunk_auto_percent);
 		break;

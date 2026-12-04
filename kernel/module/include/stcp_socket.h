@@ -2,6 +2,7 @@
 #define STCP_SOCKET_H
 
 #include <linux/wait.h>
+#include <linux/atomic.h>
 #include <linux/mutex.h>
 #include <linux/workqueue.h>
 #include <linux/list.h>
@@ -55,6 +56,11 @@ struct stcp_sock {
 	/* default sockets follow /sys/module/stcp/parameters/default_compression_level. */
 	bool compression_level_is_default;
 	u32 compression_level;
+	bool hndl_enabled;
+	atomic64_t legacy_tx_bytes, legacy_rx_bytes;
+	atomic64_t hndl_tx_bytes, hndl_rx_bytes;
+	atomic64_t hndl_tx_calls, hndl_rx_calls;
+	atomic64_t legacy_handshake_calls, hndl_handshake_calls;
 	u32 chunk_size;
 	u32 chunk_auto_percent;
 	u32 chunk_auto_min;

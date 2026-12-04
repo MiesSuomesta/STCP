@@ -145,3 +145,4 @@ robot-results/
 # Local backups and kernel build artifacts
 *.before-*
 *.mod.S
+/tests/kernel/testing/stcp_hndl_test

@@ -19,6 +19,14 @@
 #define STCP_AUTO_SAMPLES_DEFAULT      4U
 #define STCP_AUTO_SAMPLES_MAX          32U
 #define STCP_SO_AUTO_SLOT_BYTES        7
+#define STCP_SO_CHUNK_SIZE             8
+#define STCP_SO_CHUNK_AUTO_PERCENT     9
+#define STCP_SO_CHUNK_AUTO_MIN         10
+#define STCP_SO_CHUNK_AUTO_MAX         11
+#define STCP_CHUNK_AUTO_PERCENT_DEFAULT 5U
+#define STCP_CHUNK_AUTO               0
+#define STCP_CHUNK_MIN                128
+#define STCP_CHUNK_LEGACY             (2 * 1024 * 1024)
 #define STCP_AUTO_SLOT_BYTES_DEFAULT   32U
 #define STCP_AUTO_SLOT_BYTES_MAX       256U
 

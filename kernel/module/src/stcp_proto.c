@@ -287,6 +287,10 @@ static int stcp_create(
 	ssk->tx_buffer_size = 0;
 	ssk->rx_buffer = NULL;
 	ssk->rx_buffer_size = 0;
+	ssk->chunk_size = STCP_CHUNK_LEGACY;
+	ssk->chunk_auto_percent = STCP_CHUNK_AUTO_PERCENT_DEFAULT;
+	ssk->chunk_auto_min = STCP_CHUNK_MIN;
+	ssk->chunk_auto_max = STCP_CHUNK_LEGACY;
 	ssk->compression_enabled = false;
 	ssk->compression_threshold = STCP_COMPRESSION_DEFAULT_THRESHOLD;
 	ssk->compression_level_is_default = true;
@@ -403,6 +407,10 @@ struct sock *stcp_alloc_child_sock(
 	ssk->tx_buffer_size = 0;
 	ssk->rx_buffer = NULL;
 	ssk->rx_buffer_size = 0;
+	ssk->chunk_size = STCP_CHUNK_LEGACY;
+	ssk->chunk_auto_percent = STCP_CHUNK_AUTO_PERCENT_DEFAULT;
+	ssk->chunk_auto_min = STCP_CHUNK_MIN;
+	ssk->chunk_auto_max = STCP_CHUNK_LEGACY;
 	ssk->compression_enabled = false;
 	ssk->compression_threshold = STCP_COMPRESSION_DEFAULT_THRESHOLD;
 	ssk->compression_level_is_default = true;

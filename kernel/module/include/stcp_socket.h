@@ -55,6 +55,10 @@ struct stcp_sock {
 	/* default sockets follow /sys/module/stcp/parameters/default_compression_level. */
 	bool compression_level_is_default;
 	u32 compression_level;
+	u32 chunk_size;
+	u32 chunk_auto_percent;
+	u32 chunk_auto_min;
+	u32 chunk_auto_max;
 };
 
 static inline struct stcp_sock *stcp_sk(struct sock *sk)

@@ -848,6 +848,10 @@ static int stcp_accept(
 	child->rust_ctx = accepted_ctx;
 	child->compression_enabled = listener->compression_enabled;
 	child->compression_threshold = listener->compression_threshold;
+	WRITE_ONCE(child->chunk_size, READ_ONCE(listener->chunk_size));
+	child->chunk_auto_percent = READ_ONCE(listener->chunk_auto_percent);
+	child->chunk_auto_min = READ_ONCE(listener->chunk_auto_min);
+	child->chunk_auto_max = READ_ONCE(listener->chunk_auto_max);
 	child->compression_level_is_default = listener->compression_level_is_default;
 	child->compression_level = child->compression_level_is_default
 		? stcp_compression_get_default_compression_level()
@@ -1043,7 +1047,13 @@ static int stcp_sendmsg(
 	}
 
 	while (total < len) {
-		size_t chunk = min_t(size_t, len - total, STCP_IO_BUFFER_MAX);
+		u32 configured = READ_ONCE(ssk->chunk_size);
+		u32 percent = READ_ONCE(ssk->chunk_auto_percent);
+		size_t lower = READ_ONCE(ssk->chunk_auto_min);
+		size_t upper = READ_ONCE(ssk->chunk_auto_max);
+		size_t target = (len / 100) * percent + ((len % 100) * percent) / 100;
+		size_t limit = configured ? configured : min_t(size_t, upper, max_t(size_t, lower, target));
+		size_t chunk = min_t(size_t, len - total, min_t(size_t, limit, STCP_IO_BUFFER_MAX));
 		int wait_ret;
 		u64 wait_start;
 
@@ -1295,6 +1305,27 @@ static int stcp_setsockopt(
 		return -EINVAL;
 
 	switch (optname) {
+	case STCP_SO_CHUNK_AUTO_PERCENT:
+		if (value < 1 || value > 100)
+			return -EINVAL;
+		WRITE_ONCE(ssk->chunk_auto_percent, (u32)value);
+		return 0;
+	case STCP_SO_CHUNK_AUTO_MIN:
+		if (value < STCP_CHUNK_MIN || value > STCP_CHUNK_LEGACY)
+			return -EINVAL;
+		WRITE_ONCE(ssk->chunk_auto_min, (u32)value);
+		return 0;
+	case STCP_SO_CHUNK_AUTO_MAX:
+		if (value < STCP_CHUNK_MIN || value > STCP_CHUNK_LEGACY)
+			return -EINVAL;
+		WRITE_ONCE(ssk->chunk_auto_max, (u32)value);
+		return 0;
+	case STCP_SO_CHUNK_SIZE:
+		if (value != STCP_CHUNK_AUTO &&
+		    (value < STCP_CHUNK_MIN || value > STCP_CHUNK_LEGACY))
+			return -EINVAL;
+		WRITE_ONCE(ssk->chunk_size, (u32)value);
+		return 0;
 	case STCP_SO_COMPRESSION:
 		if (value != 0 && value != 1)
 			return -EINVAL;
@@ -1392,6 +1423,18 @@ static int stcp_getsockopt(
 		return -EINVAL;
 
 	switch (optname) {
+	case STCP_SO_CHUNK_AUTO_PERCENT:
+		value = (int)READ_ONCE(ssk->chunk_auto_percent);
+		break;
+	case STCP_SO_CHUNK_AUTO_MIN:
+		value = (int)READ_ONCE(ssk->chunk_auto_min);
+		break;
+	case STCP_SO_CHUNK_AUTO_MAX:
+		value = (int)READ_ONCE(ssk->chunk_auto_max);
+		break;
+	case STCP_SO_CHUNK_SIZE:
+		value = (int)READ_ONCE(ssk->chunk_size);
+		break;
 	case STCP_SO_COMPRESSION:
 		value = ssk->compression_enabled ? 1 : 0;
 		break;

@@ -161,7 +161,7 @@ fn extract_next_wire_frame(ctx: &StcpContext, queue: &SpinLock<ByteQueue>) -> Re
         let header = {
             let mut wire = queue.lock();
             if wire.len() < STCP_HEADER_LEN {
-                let partial = !wire.is_empty(); drop(wire);
+                let partial = wire.len(); drop(wire);
                 observe_partial_frame(ctx, partial);
                 return Ok(None);
             }
@@ -177,7 +177,7 @@ fn extract_next_wire_frame(ctx: &StcpContext, queue: &SpinLock<ByteQueue>) -> Re
             }
             let frame_len = STCP_HEADER_LEN.checked_add(header.payload_len).ok_or(StcpError::Protocol)?;
             if wire.len() < frame_len {
-                drop(wire); observe_partial_frame(ctx, true); return Ok(None);
+                let partial = wire.len(); drop(wire); observe_partial_frame(ctx, partial); return Ok(None);
             }
             header
         };
@@ -214,7 +214,7 @@ fn extract_next_wire_frame(ctx: &StcpContext, queue: &SpinLock<ByteQueue>) -> Re
                     }
                 }
         };
-        observe_partial_frame(ctx, false);
+        clear_partial_frame(ctx);
         return Ok(Some(WireFrame { header, payload }));
     }
 }
@@ -2034,22 +2034,38 @@ pub fn reliability_snapshot(
     )
 }
 
-fn observe_partial_frame(ctx: &StcpContext, partial: bool) {
-    let mut inner = ctx.inner.lock();
-    if !partial || inner.rx_paused { inner.rx_partial_started_ms = None; }
-    else if inner.rx_partial_started_ms.is_none() { inner.rx_partial_started_ms = Some(crate::rx_policy::now_ms()); }
+fn clear_partial_frame(ctx: &StcpContext) {
+    ctx.inner.lock().rx_partial.clear();
 }
 
-pub(crate) fn note_rx_allocation_stall(ctx: &StcpContext) { observe_partial_frame(ctx, true); }
+fn observe_partial_frame(ctx: &StcpContext, bytes: usize) {
+    let mut inner = ctx.inner.lock();
+    if inner.rx_paused { inner.rx_partial.clear(); }
+    else { inner.rx_partial.observe(crate::rx_policy::now_ms(), bytes); }
+}
+
+pub(crate) fn note_rx_allocation_stall(ctx: &StcpContext) {
+    let mut inner = ctx.inner.lock();
+    if !inner.rx_paused { inner.rx_partial.allocation_stall(crate::rx_policy::now_ms()); }
+}
 
 fn check_rx_deadline(ctx: &StcpContext) -> Result<(), StcpError> {
     let expired = {
-        let inner = ctx.inner.lock();
-        !inner.rx_paused && inner.rx_partial_started_ms.map(|start|
-            crate::rx_policy::now_ms().saturating_sub(start) >= crate::rx_policy::PARTIAL_FRAME_TIMEOUT_MS
-        ).unwrap_or(false)
+        let mut inner = ctx.inner.lock();
+        if inner.rx_paused || !inner.rx_partial.active() { return Ok(()); }
+        let now = crate::rx_policy::now_ms();
+        // Observe queued bytes before testing the deadline. The existing
+        // inner -> wire lock order is also used by carrier CID adoption.
+        let bytes = inner.connection.as_ref().map(|e|
+            incoming_queue(&e.shared, e.side).lock().len()).unwrap_or(0);
+        inner.rx_partial.refresh(now, bytes);
+        inner.rx_partial.expired(now, ctx.proto == 253)
     };
-    if expired { crate::carrier::debug_event(9112, ctx, 0, 0); fail_rx_error(ctx, -110); return Err(StcpError::Kernel(-110)); }
+    if let Some((reason, age_ms)) = expired {
+        crate::carrier::debug_event(9112, ctx, reason, age_ms);
+        fail_rx_error(ctx, -110);
+        return Err(StcpError::Kernel(-110));
+    }
     Ok(())
 }
 
@@ -2063,7 +2079,7 @@ fn pause_for_tcp_frame(ctx: &StcpContext, header: &Header) -> bool {
         frame_payload_len(ctx).min(RX_FRAME_DATA_LIMIT)
     } else { header.payload_len };
     if inner.rx_message_ready && retained != 0 && needed > inner.rx_app_data.owned_capacity_room(RX_APP_BUDGET, RX_CHUNK_LIMIT) {
-        inner.rx_paused = true; inner.rx_partial_started_ms = None; return true;
+        inner.rx_paused = true; inner.rx_partial.clear(); return true;
     }
     false
 }
@@ -2085,7 +2101,7 @@ pub(crate) fn rx_allowance(ctx: &StcpContext, maximum: usize) -> Result<usize, S
     inner.rx_paused = false;
     let high = RX_APP_BUDGET.saturating_sub(frame_payload_len(ctx).min(RX_FRAME_DATA_LIMIT) + 64);
     if inner.rx_message_ready && (used > high || inner.rx_app_data.owned_capacity_room(RX_APP_BUDGET, RX_CHUNK_LIMIT) == 0) {
-        inner.rx_paused = true; inner.rx_partial_started_ms = None; return Ok(0);
+        inner.rx_paused = true; inner.rx_partial.clear(); return Ok(0);
     }
     let endpoint = inner.connection.as_ref().map(|e| (e.shared.clone(), e.side));
     drop(inner);
@@ -2111,7 +2127,7 @@ fn fail_rx_error(ctx: &StcpContext, error: i32) {
         inner.out_of_order_frames.clear();
         if inner.rx_terminal_errno == 0 { inner.rx_terminal_errno = error; first_error = true; }
         inner.rx_paused = false;
-        inner.rx_partial_started_ms = None;
+        inner.rx_partial.clear();
         inner.rx_app_data.clear();
         inner.rx_message_ready = false;
         // Make the existing wait predicate observe this terminal state.

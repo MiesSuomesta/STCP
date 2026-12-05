@@ -80,3 +80,46 @@ statistics ABI once the baseline local runner is validated.
 
 The test suite never invokes `insmod`, `rmmod`, `modprobe`, or `make test`.
 It only opens and closes its own STCP sockets.
+
+## Live diagnostics and large runs
+
+The runner streams server and client output to the terminal while the test is
+running. C-side events include socket creation, bind/listen, accept, connect,
+round start/end, transfer progress, payload verification failures, socket
+close, and errno details. TCP progress is reported at approximately 1 MiB
+intervals; UDP progress is reported at approximately 64 KiB intervals, with
+the first few datagrams logged individually.
+
+The default per-transport client timeout is 300 seconds and can be overridden:
+
+```sh
+./scripts/test-all.sh --timeout 600 \
+  --tcp-bytes 67108864 --udp-bytes 1048576 --rounds 20
+```
+
+UDP uses 512-byte application datagrams in this test. A 64 MiB round therefore
+requires 131,072 datagrams; 20 rounds require 2,621,440 datagrams. This is a
+large packet-rate test, not just a bulk-byte test. Start with a smaller UDP
+payload (for example 64 KiB or 1 MiB per round), verify correctness, then
+increase it deliberately.
+
+If the server exits with an error while the client is still waiting, the
+runner now reports the server's diagnostic and terminates the blocked client
+instead of waiting for the full client timeout. The JSON report retains both
+process logs and exit statuses.
+
+
+## Logging timestamps
+
+All runner and C client/server log lines include the local calendar date and millisecond timestamp (`YYYY-MM-DD HH:MM:SS.mmm`). The runner JSON report retains its UTC ISO-8601 timestamp.
+
+
+## End-of-run summary
+
+At suite exit the runner prints a compact TCP/UDP summary with planned and
+verified/echoed MiB, rounds, elapsed time, client/server exit codes, and
+per-direction goodput. UDP also reports the datagram totals observed at both
+ends. The JSON report stores the same per-transport metrics under `results`
+and the overall duration/result under `summary`. Throughput is reported in
+MiB/s; `aggregate_echo_mib_s` counts both the client-to-server and
+server-to-client echo traffic.

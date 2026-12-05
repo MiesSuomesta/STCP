@@ -1,11 +1,56 @@
+#define _POSIX_C_SOURCE 200809L
 #include "common.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+
+static struct timespec log_epoch;
+static int log_epoch_set;
+
+void stcp_logf(const char *role, const char *transport,
+               const char *format, ...)
+{
+    struct timespec now;
+    struct timespec wall;
+    struct tm local;
+    char date_time[40];
+    double elapsed;
+    va_list args;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        now.tv_sec = 0;
+        now.tv_nsec = 0;
+    }
+    if (clock_gettime(CLOCK_REALTIME, &wall) == 0 &&
+        localtime_r(&wall.tv_sec, &local) != NULL &&
+        strftime(date_time, sizeof(date_time), "%Y-%m-%d %H:%M:%S", &local) > 0) {
+        size_t used = strlen(date_time);
+        (void)snprintf(date_time + used, sizeof(date_time) - used,
+                       ".%03ld", wall.tv_nsec / 1000000L);
+    } else {
+        (void)snprintf(date_time, sizeof(date_time), "date-unavailable");
+    }
+    if (!log_epoch_set) {
+        log_epoch = now;
+        log_epoch_set = 1;
+    }
+    elapsed = (double)(now.tv_sec - log_epoch.tv_sec) +
+              (double)(now.tv_nsec - log_epoch.tv_nsec) / 1000000000.0;
+
+    fprintf(stdout, "[%s] [+%9.3fs] %-6s %-3s ",
+            date_time, elapsed, role, transport);
+    va_start(args, format);
+    vfprintf(stdout, format, args);
+    va_end(args);
+    fputc('\n', stdout);
+    fflush(stdout);
+}
 
 int stcp_make_socket(int type)
 {

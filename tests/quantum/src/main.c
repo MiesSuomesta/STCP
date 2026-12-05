@@ -59,6 +59,8 @@ static void usage(const char *program)
 
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
     int type;
     unsigned short port;
     size_t bytes;

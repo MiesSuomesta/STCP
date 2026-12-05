@@ -12,5 +12,7 @@ int stcp_run_server(int type, unsigned short port,
                     size_t bytes, unsigned int rounds);
 int stcp_run_client(int type, const char *host, unsigned short port,
                     size_t bytes, unsigned int rounds);
+void stcp_logf(const char *role, const char *transport,
+               const char *format, ...);
 
 #endif

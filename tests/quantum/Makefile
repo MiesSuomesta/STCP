@@ -1,6 +1,6 @@
 CC ?= cc
 CFLAGS ?= -O2 -g
-CFLAGS += -std=c11 -Wall -Wextra -Wpedantic -Werror
+CFLAGS += -std=c11 -Wall -Wextra -Wpedantic -Werror -pthread
 CPPFLAGS += -Iinclude -Isrc
 
 BUILD_DIR := build

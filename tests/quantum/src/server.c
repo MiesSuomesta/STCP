@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #define TCP_PROGRESS_BYTES (1024u * 1024u)
 #define UDP_PROGRESS_BYTES (64u * 1024u)
@@ -146,73 +147,147 @@ static int run_udp_session(int fd, size_t bytes, unsigned int rounds)
     return 0;
 }
 
+struct server_worker_args {
+    int type;
+    int fd;
+    size_t bytes;
+    unsigned int rounds;
+    unsigned int worker_id;
+    unsigned int thread_count;
+    int result;
+};
+
+static void *server_worker(void *opaque)
+{
+    struct server_worker_args *args = opaque;
+    const char *kind = args->type == SOCK_STREAM ? "TCP" : "UDP";
+
+    stcp_set_worker_id(args->worker_id);
+    stcp_logf("SERVER", kind, "WORKER_START worker=%u/%u peer_fd=%d",
+              args->worker_id, args->thread_count, args->fd);
+    if (qmem_mode(args->fd, 0) < 0) {
+        perror("QMEM accepted mode");
+        args->result = 1;
+        close(args->fd);
+        return NULL;
+    }
+    args->result = args->type == SOCK_STREAM
+        ? (run_tcp_session(args->fd, args->bytes, args->rounds) == 0 ? 0 : 1)
+        : (run_udp_session(args->fd, args->bytes, args->rounds) == 0 ? 0 : 1);
+    if (args->result == 0 && qmem_verify(args->fd, args->bytes * (size_t)args->rounds) < 0) {
+        perror("QMEM stats");
+        args->result = 1;
+    }
+    stcp_logf("SERVER", kind, "WORKER_TEST_%s worker=%u",
+              args->result == 0 ? "PASS" : "FAIL", args->worker_id);
+    close(args->fd);
+    stcp_logf("SERVER", kind, "PEER_SOCKET_CLOSED worker=%u", args->worker_id);
+    return NULL;
+}
+
 int stcp_run_server(int type, unsigned short port,
-                    size_t bytes, unsigned int rounds)
+                    size_t bytes, unsigned int rounds, unsigned int threads)
 {
     struct sockaddr_in address;
     int listener = -1;
-    int peer = -1;
-    int result = 1;
+    int result = 0;
+    unsigned int accepted = 0;
+    unsigned int index;
+    pthread_t *ids = NULL;
+    struct server_worker_args *workers = NULL;
     const char *kind = type == SOCK_STREAM ? "TCP" : "UDP";
 
+    stcp_set_worker_id(0);
     stcp_logf("SERVER", kind,
-              "START bind=127.0.0.1 port=%u bytes_per_round=%zu rounds=%u total_each_direction=%zu",
-              port, bytes, rounds, bytes * (size_t)rounds);
+              "START bind=127.0.0.1 port=%u bytes_per_round=%zu rounds=%u threads=%u total_each_direction=%zu",
+              port, bytes, rounds, threads,
+              bytes * (size_t)rounds * (size_t)threads);
     if (stcp_make_address(&address, "127.0.0.1", port) < 0) {
-        stcp_logf("SERVER", kind, "ADDRESS_FAIL errno=%d (%s)",
-                  errno, strerror(errno));
+        stcp_logf("SERVER", kind, "ADDRESS_FAIL errno=%d (%s)", errno, strerror(errno));
         return 1;
+    }
+    ids = calloc(threads, sizeof(*ids));
+    workers = calloc(threads, sizeof(*workers));
+    if (!ids || !workers) {
+        stcp_logf("SERVER", kind, "ALLOC_FAIL threads=%u errno=%d (%s)",
+                  threads, errno, strerror(errno));
+        result = 1;
+        goto out;
     }
 
     listener = stcp_make_socket(type);
     if (listener < 0) {
-        stcp_logf("SERVER", kind, "SOCKET_FAIL errno=%d (%s)",
-                  errno, strerror(errno));
-        return 1;
+        stcp_logf("SERVER", kind, "SOCKET_FAIL errno=%d (%s)", errno, strerror(errno));
+        result = 1;
+        goto out;
     }
     stcp_logf("SERVER", kind, "SOCKET_CREATED fd=%d family=%d type=%d protocol=%d",
               listener, AF_STCP, type, STCP_PROTOCOL);
-
+    if (qmem_mode(listener, 1) < 0) {
+        perror("QMEM listener mode");
+        result = 1;
+        goto out;
+    }
     if (bind(listener, (struct sockaddr *)&address, sizeof(address)) < 0) {
-        stcp_logf("SERVER", kind, "BIND_FAIL errno=%d (%s)",
-                  errno, strerror(errno));
+        stcp_logf("SERVER", kind, "BIND_FAIL errno=%d (%s)", errno, strerror(errno));
+        result = 1;
         goto out;
     }
     stcp_logf("SERVER", kind, "BIND_OK");
-
-    /* The current STCP SOCK_DGRAM API also uses listen()/accept(). */
-    if (listen(listener, 16) < 0) {
-        stcp_logf("SERVER", kind, "LISTEN_FAIL errno=%d (%s)",
-                  errno, strerror(errno));
+    if (listen(listener, (int)threads) < 0) {
+        stcp_logf("SERVER", kind, "LISTEN_FAIL errno=%d (%s)", errno, strerror(errno));
+        result = 1;
         goto out;
     }
-    stcp_logf("SERVER", kind, "LISTEN_OK backlog=16");
-    stcp_logf("SERVER", kind, "READY port=%u", port);
+    stcp_logf("SERVER", kind, "LISTEN_OK backlog=%u", threads);
+    stcp_logf("SERVER", kind, "READY port=%u expected_clients=%u", port, threads);
 
-    stcp_logf("SERVER", kind, "ACCEPT_WAIT");
-    peer = accept(listener, NULL, NULL);
-    if (peer < 0) {
-        stcp_logf("SERVER", kind, "ACCEPT_FAIL errno=%d (%s)",
-                  errno, strerror(errno));
-        goto out;
+    while (accepted < threads) {
+        int peer;
+        do {
+            peer = accept(listener, NULL, NULL);
+        } while (peer < 0 && errno == EINTR);
+        if (peer < 0) {
+            stcp_logf("SERVER", kind, "ACCEPT_FAIL worker=%u errno=%d (%s)",
+                      accepted + 1, errno, strerror(errno));
+            result = 1;
+            break;
+        }
+        workers[accepted] = (struct server_worker_args) {
+            .type = type, .fd = peer, .bytes = bytes, .rounds = rounds,
+            .worker_id = accepted + 1, .thread_count = threads, .result = 1,
+        };
+        {
+            int thread_rc = pthread_create(&ids[accepted], NULL, server_worker, &workers[accepted]);
+            if (thread_rc != 0) {
+                stcp_logf("SERVER", kind, "THREAD_CREATE_FAIL worker=%u rc=%d (%s)",
+                          accepted + 1, thread_rc, strerror(thread_rc));
+                close(peer);
+                result = 1;
+                break;
+            }
+        }
+        ++accepted;
+        stcp_logf("SERVER", kind, "ACCEPTED worker=%u/%u peer_fd=%d",
+                  accepted, threads, peer);
     }
-    stcp_logf("SERVER", kind, "ACCEPTED peer_fd=%d", peer);
 
-    if (type == SOCK_STREAM)
-        result = run_tcp_session(peer, bytes, rounds) == 0 ? 0 : 1;
-    else
-        result = run_udp_session(peer, bytes, rounds) == 0 ? 0 : 1;
-
-    stcp_logf("SERVER", kind, "TEST_%s", result == 0 ? "PASS" : "FAIL");
+    for (index = 0; index < accepted; ++index) {
+        (void)pthread_join(ids[index], NULL);
+        if (workers[index].result != 0)
+            result = 1;
+        stcp_logf("SERVER", kind, "WORKER_EXIT worker=%u status=%s",
+                  index + 1, workers[index].result == 0 ? "PASS" : "FAIL");
+    }
+    stcp_logf("SERVER", kind, "TEST_%s workers=%u/%u",
+              (!result && accepted == threads) ? "PASS" : "FAIL", accepted, threads);
 
 out:
-    if (peer >= 0) {
-        close(peer);
-        stcp_logf("SERVER", kind, "PEER_SOCKET_CLOSED");
-    }
     if (listener >= 0) {
         close(listener);
         stcp_logf("SERVER", kind, "LISTENER_SOCKET_CLOSED");
     }
-    return result;
+    free(ids);
+    free(workers);
+    return result || accepted != threads ? 1 : 0;
 }

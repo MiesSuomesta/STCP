@@ -4,7 +4,9 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -12,6 +14,13 @@
 
 static struct timespec log_epoch;
 static int log_epoch_set;
+static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local unsigned int current_worker_id;
+
+void stcp_set_worker_id(unsigned int worker_id)
+{
+    current_worker_id = worker_id;
+}
 
 void stcp_logf(const char *role, const char *transport,
                const char *format, ...)
@@ -23,6 +32,7 @@ void stcp_logf(const char *role, const char *transport,
     double elapsed;
     va_list args;
 
+    pthread_mutex_lock(&log_mutex);
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
         now.tv_sec = 0;
         now.tv_nsec = 0;
@@ -43,13 +53,14 @@ void stcp_logf(const char *role, const char *transport,
     elapsed = (double)(now.tv_sec - log_epoch.tv_sec) +
               (double)(now.tv_nsec - log_epoch.tv_nsec) / 1000000000.0;
 
-    fprintf(stdout, "[%s] [+%9.3fs] %-6s %-3s ",
-            date_time, elapsed, role, transport);
+    fprintf(stdout, "[%s] [+%9.3fs] [worker=%u] %-6s %-3s ",
+            date_time, elapsed, current_worker_id, role, transport);
     va_start(args, format);
     vfprintf(stdout, format, args);
     va_end(args);
     fputc('\n', stdout);
     fflush(stdout);
+    pthread_mutex_unlock(&log_mutex);
 }
 
 int stcp_make_socket(int type)
@@ -151,5 +162,37 @@ int stcp_verify_pattern(const uint8_t *buffer, size_t length,
         }
     }
 
+    return 0;
+}
+
+/* Test-only ABI, matching stcp_hndl_lifecycle_test.c. */
+int qmem_mode(int fd, int set)
+{
+    const char *env = getenv("STCP_QMEM_HNDL");
+    int expected, actual = -1;
+    socklen_t len = sizeof(actual);
+    if (!env) return 0;
+    if (strcmp(env, "0") && strcmp(env, "1")) { errno = EINVAL; return -1; }
+    expected = env[0] - '0';
+    if (set && setsockopt(fd, 45, 12, &expected, sizeof(expected)) < 0) return -1;
+    if (getsockopt(fd, 45, 12, &actual, &len) < 0) return -1;
+    if (len != sizeof(actual) || actual != expected) { errno = EPROTO; return -1; }
+    return 0;
+}
+
+int qmem_verify(int fd, size_t bytes)
+{
+    const char *env = getenv("STCP_QMEM_HNDL");
+    uint64_t s[8] = {0};
+    socklen_t len = sizeof(s);
+    int h;
+    if (!env) return 0;
+    h = env[0] == '1';
+    if (qmem_mode(fd, 0) < 0 || getsockopt(fd, 45, 13, s, &len) < 0) return -1;
+    if (len != sizeof(s) || s[h ? 2 : 0] != bytes || s[h ? 3 : 1] != bytes ||
+        s[h ? 0 : 2] || s[h ? 1 : 3] || !s[h ? 7 : 6] || s[h ? 6 : 7]) {
+        errno = EPROTO; return -1;
+    }
+    stcp_logf("QMEM", "ABI", "HNDL_VERIFIED mode=%d bytes_each_way=%zu", h, bytes);
     return 0;
 }

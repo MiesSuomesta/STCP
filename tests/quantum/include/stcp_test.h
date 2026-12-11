@@ -14,6 +14,7 @@
 #define STCP_TEST_CHUNK 16384u
 #define STCP_UDP_CHUNK 512u
 #define STCP_UDP_MAX_PAYLOAD 1024u
+#define STCP_MAX_THREADS 128u
 
 int stcp_send_all(int fd, const void *buffer, size_t length);
 int stcp_recv_exact(int fd, void *buffer, size_t length);

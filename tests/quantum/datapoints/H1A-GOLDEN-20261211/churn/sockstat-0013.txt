@@ -1,0 +1,5 @@
+sockets: used 1548
+TCP: inuse 37 orphan 0 tw 1119 alloc 103 mem 0
+UDP: inuse 31 mem 230
+RAW: inuse 0
+FRAG: inuse 0 memory 0

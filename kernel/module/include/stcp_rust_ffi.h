@@ -32,6 +32,7 @@ void stcp_rust_exit(void);
 /* Current Rust ABI: returns errno and writes the context through out_ctx. */
 int stcp_rust_create(u8 proto, void **out_ctx);
 void stcp_rust_release(void *ctx);
+void stcp_rust_quiesce_rx(void *ctx);
 
 void stcp_rust_set_owner(void *ctx, void *owner);
 void stcp_rust_set_carrier(void *ctx, void *carrier);
@@ -42,6 +43,7 @@ int stcp_rust_set_compression_level(void *ctx, u32 level);
 
 int stcp_rust_has_data(void *ctx);
 int stcp_rust_is_connected(void *ctx);
+int stcp_rust_rx_terminal_error(void *ctx);
 /* 1 = sendable, 0 = retry later, negative = terminal errno. */
 int stcp_rust_can_send(void *ctx, size_t len);
 

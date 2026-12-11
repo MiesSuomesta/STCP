@@ -116,6 +116,13 @@ pub extern "C" fn stcp_rust_create(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn stcp_rust_quiesce_rx(raw: *mut c_void) {
+    let _ = with_ctx(raw, |ctx| {
+        crate::carrier::unregister_context(ctx);
+    });
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn stcp_rust_release(
     raw: *mut c_void,
 ) {
@@ -393,6 +400,13 @@ pub extern "C" fn stcp_rust_peer_public_key_ready(raw: *mut c_void) -> c_int {
         Ok(true) => 1,
         Ok(false) => 0,
         Err(errno) => errno,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn stcp_rust_rx_terminal_error(raw: *mut c_void) -> c_int {
+    match with_ctx(raw, |ctx| ctx.inner.lock().rx_terminal_errno) {
+        Ok(errno) | Err(errno) => errno,
     }
 }
 

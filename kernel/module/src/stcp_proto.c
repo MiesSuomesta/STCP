@@ -77,27 +77,27 @@ static void stcp_retransmit_workfn(struct work_struct *work)
 	       READ_ONCE(ssk->teardown_started), active,
 	       current->pid, current->comm);
 
-	if (unlikely(READ_ONCE(ssk->teardown_started)))
-		pr_err("STCP-LIFETIME-BUG: retransmit callback entered after teardown "
-		       "id=%llu ssk=%px ctx=%px carrier=%px active=%d\n",
-		       READ_ONCE(ssk->lifetime_id), ssk,
-		       READ_ONCE(ssk->rust_ctx), READ_ONCE(ssk->carrier), active);
-
-	/* release() clears the run flag before cancel_delayed_work_sync(). */
-	if (!READ_ONCE(ssk->retransmit_work_started))
-		goto out;
-
-	rust_ctx = READ_ONCE(ssk->rust_ctx);
-	if (!rust_ctx) {
-		WRITE_ONCE(ssk->retransmit_work_started, false);
+	/* A queued callback may enter during cancellation; do not admit a tick. */
+	spin_lock(&ssk->retransmit_lock);
+	if (ssk->retransmit_stopped || READ_ONCE(ssk->teardown_started) ||
+	    !ssk->retransmit_work_started) {
+		spin_unlock(&ssk->retransmit_lock);
 		goto out;
 	}
+	rust_ctx = READ_ONCE(ssk->rust_ctx);
+	if (!rust_ctx)
+		WRITE_ONCE(ssk->retransmit_work_started, false);
+	spin_unlock(&ssk->retransmit_lock);
+	if (!rust_ctx)
+		goto out;
 
 	tick_rc = stcp_rust_tick(rust_ctx);
 	if (tick_rc < 0)
 		pr_warn_ratelimited("STCP_RETX_TICK_ERROR rc=%d\n", tick_rc);
 
-	if ((tick_rc > 0 || tick_rc == -EAGAIN || tick_rc == -ENOMEM) &&
+	spin_lock(&ssk->retransmit_lock);
+	if (!ssk->retransmit_stopped &&
+	    (tick_rc > 0 || tick_rc == -EAGAIN || tick_rc == -ENOMEM) &&
 	    READ_ONCE(ssk->retransmit_work_started) &&
 	    !READ_ONCE(ssk->teardown_started) &&
 	    READ_ONCE(ssk->rust_ctx) == rust_ctx) {
@@ -110,6 +110,7 @@ static void stcp_retransmit_workfn(struct work_struct *work)
 	} else {
 		WRITE_ONCE(ssk->retransmit_work_started, false);
 	}
+	spin_unlock(&ssk->retransmit_lock);
 
 out:
 	active = atomic_dec_return(&ssk->retransmit_callbacks);
@@ -126,8 +127,13 @@ void stcp_start_retransmit_work(struct stcp_sock *ssk)
 {
 	struct stcp_carrier *carrier;
 
-	if (!ssk || !READ_ONCE(ssk->rust_ctx))
+	if (!ssk)
 		return;
+
+	spin_lock(&ssk->retransmit_lock);
+	if (ssk->retransmit_stopped || READ_ONCE(ssk->teardown_started) ||
+	    !READ_ONCE(ssk->rust_ctx))
+		goto unlock;
 
 	/*
 	 * STCP retransmission is required only for the UDP carrier. TCP already
@@ -142,17 +148,20 @@ void stcp_start_retransmit_work(struct stcp_sock *ssk)
 	 */
 	carrier = READ_ONCE(ssk->carrier);
 	if (!carrier || !stcp_carrier_needs_reliability(carrier))
-		return;
+		goto unlock;
 
 	/* Do not queue the same delayed work twice. */
-	if (xchg(&ssk->retransmit_work_started, true))
-		return;
+	if (ssk->retransmit_work_started)
+		goto unlock;
+	WRITE_ONCE(ssk->retransmit_work_started, true);
 
 	mod_delayed_work(
 		system_dfl_wq,
 		&ssk->retransmit_work,
 		msecs_to_jiffies(STCP_RETRANSMIT_INTERVAL_MS)
 	);
+unlock:
+	spin_unlock(&ssk->retransmit_lock);
 }
 
 void stcp_stop_retransmit_work(struct stcp_sock *ssk)
@@ -170,7 +179,10 @@ void stcp_stop_retransmit_work(struct stcp_sock *ssk)
 	       atomic_read(&ssk->retransmit_callbacks),
 	       delayed_work_pending(&ssk->retransmit_work),
 	       READ_ONCE(ssk->teardown_started));
+	spin_lock(&ssk->retransmit_lock);
+	ssk->retransmit_stopped = true;
 	WRITE_ONCE(ssk->retransmit_work_started, false);
+	spin_unlock(&ssk->retransmit_lock);
 	cancel_delayed_work_sync(&ssk->retransmit_work);
 	no_printk("stcp-lifetime: RETX-STOP-EXIT id=%llu ssk=%px active=%d pending=%d teardown=%d\n",
 	       READ_ONCE(ssk->lifetime_id), ssk,
@@ -244,6 +256,8 @@ static int stcp_create(
 	INIT_DELAYED_WORK(&ssk->retransmit_work, stcp_retransmit_workfn);
 	ssk->retransmit_work_started = false;
 	ssk->lifetime_id = (u64)atomic64_inc_return(&stcp_lifetime_seq);
+	spin_lock_init(&ssk->retransmit_lock);
+	ssk->retransmit_stopped = false;
 	ssk->teardown_started = false;
 	atomic_set(&ssk->retransmit_callbacks, 0);
 	atomic_set(&ssk->recv_callbacks, 0);
@@ -373,6 +387,8 @@ struct sock *stcp_alloc_child_sock(
 	INIT_DELAYED_WORK(&ssk->retransmit_work, stcp_retransmit_workfn);
 	ssk->retransmit_work_started = false;
 	ssk->lifetime_id = (u64)atomic64_inc_return(&stcp_lifetime_seq);
+	spin_lock_init(&ssk->retransmit_lock);
+	ssk->retransmit_stopped = false;
 	ssk->teardown_started = false;
 	atomic_set(&ssk->retransmit_callbacks, 0);
 	atomic_set(&ssk->recv_callbacks, 0);

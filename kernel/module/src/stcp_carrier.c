@@ -314,6 +314,12 @@ static bool stcp_carrier_stop_root(struct stcp_carrier *carrier)
 		return true;
 	}
 
+	/* Never join our own receiver, including while another stopper waits. */
+	if (WARN_ON_ONCE(carrier->receiver == current)) {
+		mutex_unlock(&carrier->lifecycle_lock);
+		return false;
+	}
+
 	if (carrier->stopping) {
 		wait_for_other = true;
 		receiver = NULL;
@@ -321,7 +327,6 @@ static bool stcp_carrier_stop_root(struct stcp_carrier *carrier)
 	} else {
 		carrier->stopping = true;
 		receiver = carrier->receiver;
-		carrier->receiver = NULL;
 		socket = carrier->socket;
 	}
 
@@ -340,21 +345,12 @@ static bool stcp_carrier_stop_root(struct stcp_carrier *carrier)
 	if (receiver && socket)
 		kernel_sock_shutdown(socket, SHUT_RDWR);
 
-	if (receiver && !IS_ERR(receiver)) {
-		if (WARN_ON_ONCE(receiver == current)) {
-			/* This path is forbidden; leak rather than free under RX. */
-			mutex_lock(&carrier->lifecycle_lock);
-			carrier->receiver = receiver;
-			carrier->stopping = false;
-			mutex_unlock(&carrier->lifecycle_lock);
-			return false;
-		}
-
+	if (receiver && !IS_ERR(receiver))
 		kthread_stop(receiver);
-	}
 
 	/* No receiver callback can run after kthread_stop() returns. */
 	mutex_lock(&carrier->lifecycle_lock);
+	carrier->receiver = NULL;
 	carrier->rust_ctx = NULL;
 	carrier->owner = NULL;
 	carrier->connected = false;
@@ -455,7 +451,7 @@ static int stcp_receiver_thread(void *argument)
 		? STCP_CARRIER_UDP_RX_BUFFER_SIZE
 		: STCP_CARRIER_TCP_RX_BUFFER_SIZE;
 
-	pr_emerg("stcp-xconnect: RX01 thread-enter cid=%llu carrier=%px kind=%d socket=%px buffer_size=%zu pid=%d comm=%s\n",
+	pr_debug("stcp-xconnect: RX01 thread-enter cid=%llu carrier=%px kind=%d socket=%px buffer_size=%zu pid=%d comm=%s\n",
 		 READ_ONCE(carrier->debug_id), carrier, carrier->kind,
 		 READ_ONCE(carrier->socket), buffer_size, current->pid, current->comm);
 	buffer = kvmalloc(buffer_size, GFP_KERNEL | __GFP_NOWARN);
@@ -470,7 +466,7 @@ static int stcp_receiver_thread(void *argument)
 		return -ENOMEM;
 	}
 
-	pr_emerg("stcp-xconnect: RX02 buffer-ready cid=%llu carrier=%px buffer=%px size=%zu\n",
+	pr_debug("stcp-xconnect: RX02 buffer-ready cid=%llu carrier=%px buffer=%px size=%zu\n",
 		 READ_ONCE(carrier->debug_id), carrier, buffer, buffer_size);
 
 	while (!kthread_should_stop()) {
@@ -488,6 +484,11 @@ static int stcp_receiver_thread(void *argument)
 		u16 peer_port = 0;
 		ssize_t received_len;
 		int ret;
+
+		if (READ_ONCE(carrier->stopping)) {
+			schedule_timeout_interruptible(1);
+			continue;
+		}
 
         if (carrier->kind == STCP_CARRIER_TCP && READ_ONCE(carrier->rust_ctx)) {
             u64 allowance_start = ktime_get_ns();
@@ -514,7 +515,7 @@ static int stcp_receiver_thread(void *argument)
 				 atomic_dec_if_positive(&carrier->debug_rx_budget) >= 0;
 
 			if (trace_recv)
-				pr_emerg("stcp-xconnect: RX03 recv-enter cid=%llu carrier=%px socket=%px\n",
+				pr_debug("stcp-xconnect: RX03 recv-enter cid=%llu carrier=%px socket=%px\n",
 					 READ_ONCE(carrier->debug_id), carrier, READ_ONCE(carrier->socket));
 		ret = kernel_recvmsg(
 			carrier->socket,
@@ -526,15 +527,16 @@ static int stcp_receiver_thread(void *argument)
 		);
 
 			if (trace_recv)
-				pr_emerg("stcp-xconnect: RX04 recv-exit cid=%llu carrier=%px ret=%d\n",
+				pr_debug("stcp-xconnect: RX04 recv-exit cid=%llu carrier=%px ret=%d\n",
 					 READ_ONCE(carrier->debug_id), carrier, ret);
 		}
 
 		if (ret <= 0) {
-			if (carrier->kind == STCP_CARRIER_TCP && !kthread_should_stop()) {
+			if (carrier->kind == STCP_CARRIER_TCP && !kthread_should_stop() &&
+			    !READ_ONCE(carrier->stopping)) {
 				int terminal = ret < 0 ? ret : -ECONNRESET;
 
-				pr_emerg("stcp-xconnect: RX05 terminal cid=%llu carrier=%px ret=%d terminal=%d owner=%px\n",
+				pr_debug("stcp-xconnect: RX05 terminal cid=%llu carrier=%px ret=%d terminal=%d owner=%px\n",
 					 READ_ONCE(carrier->debug_id), carrier, ret, terminal,
 					 READ_ONCE(carrier->owner));
 				stcp_carrier_record_terminal_error(carrier, terminal);
@@ -585,9 +587,23 @@ static int stcp_receiver_thread(void *argument)
 
 
 		{
-			void *callback_ctx = READ_ONCE(carrier->rust_ctx);
-			void *callback_owner = READ_ONCE(carrier->owner);
-			int active = atomic_inc_return(&carrier->rx_callbacks);
+			void *callback_ctx;
+			void *callback_owner;
+			int active;
+
+			/* Admit callbacks under the same lock that publishes stopping.
+			 * Do not hold it across Rust: callbacks may send on this carrier. */
+			mutex_lock(&carrier->lifecycle_lock);
+			if (carrier->stopping || carrier->stopped) {
+				mutex_unlock(&carrier->lifecycle_lock);
+				while (!kthread_should_stop())
+					schedule_timeout_interruptible(1);
+				break;
+			}
+			callback_ctx = READ_ONCE(carrier->rust_ctx);
+			callback_owner = READ_ONCE(carrier->owner);
+			active = atomic_inc_return(&carrier->rx_callbacks);
+			mutex_unlock(&carrier->lifecycle_lock);
 
 			if (READ_ONCE(stcp_verbose_debug))
 			no_printk("stcp-lifetime: RX-CB-ENTER cid=%llu carrier=%px ctx=%px owner=%px stopped=%d stopping=%d destroy=%d active=%d len=%zd pid=%d comm=%s\n",
@@ -596,7 +612,7 @@ static int stcp_receiver_thread(void *argument)
 			       READ_ONCE(carrier->stopping), READ_ONCE(carrier->destroy_started),
 			       active, received_len, current->pid, current->comm);
 
-			if (unlikely(READ_ONCE(carrier->destroy_started) || !callback_ctx))
+			if (unlikely(!callback_ctx))
 				pr_err("STCP-LIFETIME-BUG: RX callback after detach/teardown cid=%llu carrier=%px ctx=%px owner=%px destroy=%d stopping=%d\n",
 				       READ_ONCE(carrier->debug_id), carrier, callback_ctx,
 				       callback_owner, READ_ONCE(carrier->destroy_started),
@@ -615,7 +631,7 @@ static int stcp_receiver_thread(void *argument)
                      } else {
                          ret = stcp_rust_carrier_receive_from(callback_ctx, buffer, (size_t)received_len, peer_addr, peer_port);
                      }
-                    if (carrier->kind != STCP_CARRIER_TCP || ret != -ENOMEM || kthread_should_stop()) break;
+                    if (carrier->kind != STCP_CARRIER_TCP || ret != -ENOMEM || kthread_should_stop() || READ_ONCE(carrier->stopping)) break;
                     schedule_timeout_interruptible(msecs_to_jiffies(10) ?: 1);
                 } while (!kthread_should_stop());
             } else ret = -ESHUTDOWN;
@@ -628,6 +644,8 @@ static int stcp_receiver_thread(void *argument)
 			       active, ret, current->pid, current->comm);
 		}
 
+		if (READ_ONCE(carrier->stopping))
+			continue;
 		cond_resched();
 
                 if (ret) {
@@ -667,7 +685,7 @@ static int stcp_carrier_start_receiver(struct stcp_carrier *carrier)
 	if (!carrier || !carrier->socket)
 		return -EINVAL;
 
-	pr_emerg("stcp-xconnect: R01 rx-create-lock-enter cid=%llu carrier=%px socket=%px receiver=%px stopping=%d\n",
+	pr_debug("stcp-xconnect: R01 rx-create-lock-enter cid=%llu carrier=%px socket=%px receiver=%px stopping=%d\n",
 		 READ_ONCE(carrier->debug_id), carrier, READ_ONCE(carrier->socket),
 		 READ_ONCE(carrier->receiver), READ_ONCE(carrier->stopping));
 
@@ -689,7 +707,7 @@ static int stcp_carrier_start_receiver(struct stcp_carrier *carrier)
 	 * to reason about and used to leave a small publication window during
 	 * cross-host handshakes.
 	 */
-	pr_emerg("stcp-xconnect: R02 kthread-create-enter cid=%llu carrier=%px\n",
+	pr_debug("stcp-xconnect: R02 kthread-create-enter cid=%llu carrier=%px\n",
 		 READ_ONCE(carrier->debug_id), carrier);
 	receiver = kthread_create(
 		stcp_receiver_thread,
@@ -700,25 +718,24 @@ static int stcp_carrier_start_receiver(struct stcp_carrier *carrier)
 
 	if (IS_ERR(receiver)) {
 		ret = PTR_ERR(receiver);
-		pr_emerg("stcp-xconnect: R03 kthread-create-failed cid=%llu carrier=%px ret=%d\n",
+		pr_debug("stcp-xconnect: R03 kthread-create-failed cid=%llu carrier=%px ret=%d\n",
 			 READ_ONCE(carrier->debug_id), carrier, ret);
 		goto out_unlock;
 	}
 
 	carrier->receiver = receiver;
-	pr_emerg("stcp-xconnect: R03 rx-published cid=%llu carrier=%px receiver=%px\n",
+	pr_debug("stcp-xconnect: R03 rx-published cid=%llu carrier=%px receiver=%px\n",
 		 READ_ONCE(carrier->debug_id), carrier, receiver);
 
  out_unlock:
-	mutex_unlock(&carrier->lifecycle_lock);
-
 	if (!ret && receiver && !IS_ERR(receiver)) {
-		pr_emerg("stcp-xconnect: R04 rx-wake cid=%llu carrier=%px receiver=%px\n",
+		pr_debug("stcp-xconnect: R04 rx-wake cid=%llu carrier=%px receiver=%px\n",
 			 READ_ONCE(carrier->debug_id), carrier, receiver);
 		wake_up_process(receiver);
 	}
+	mutex_unlock(&carrier->lifecycle_lock);
 
-	pr_emerg("stcp-xconnect: R05 rx-start-return cid=%llu carrier=%px ret=%d receiver=%px\n",
+	pr_debug("stcp-xconnect: R05 rx-start-return cid=%llu carrier=%px ret=%d receiver=%px\n",
 		 READ_ONCE(carrier->debug_id), carrier, ret, READ_ONCE(carrier->receiver));
 	return ret;
 }
@@ -936,6 +953,13 @@ int stcp_carrier_get_endpoints(
 	return 0;
 }
 
+/* UDP children have no receiver of their own; their Rust demux must
+ * be unregistered and drained by the caller before destroying them. */
+bool stcp_carrier_quiesce(struct stcp_carrier *carrier)
+{
+	return !carrier || carrier->parent || stcp_carrier_stop_root(carrier);
+}
+
 void stcp_carrier_destroy(struct stcp_carrier *carrier)
 {
 	if (!carrier)
@@ -965,8 +989,8 @@ void stcp_carrier_destroy(struct stcp_carrier *carrier)
 	 * context is freed.  Child references keep only the inert root object
 	 * alive until their own release.
 	 */
-	stcp_carrier_stop_root(carrier);
-	stcp_carrier_put_root(carrier);
+	if (stcp_carrier_stop_root(carrier))
+		stcp_carrier_put_root(carrier);
 }
 
 enum stcp_carrier_kind stcp_carrier_get_kind(
@@ -1287,7 +1311,7 @@ ssize_t stcp_carrier_send(
 			     atomic_dec_if_positive(&carrier->debug_tx_budget) >= 0;
 
 		if (trace_send)
-		pr_emerg("stcp-xconnect: TX01 send-lock-enter cid=%llu carrier=%px len=%zu stopping=%d connected=%d socket=%px\n",
+		pr_debug("stcp-xconnect: TX01 send-lock-enter cid=%llu carrier=%px len=%zu stopping=%d connected=%d socket=%px\n",
 			 READ_ONCE(carrier->debug_id), carrier, len, READ_ONCE(carrier->stopping),
 			 READ_ONCE(carrier->connected), READ_ONCE(carrier->socket));
 		mutex_lock(&carrier->lifecycle_lock);
@@ -1300,7 +1324,7 @@ ssize_t stcp_carrier_send(
 		mutex_unlock(&carrier->lifecycle_lock);
 
 		if (trace_send)
-		pr_emerg("stcp-xconnect: TX02 send-active cid=%llu carrier=%px socket=%px active=%d len=%zu\n",
+		pr_debug("stcp-xconnect: TX02 send-active cid=%llu carrier=%px socket=%px active=%d len=%zu\n",
 			 READ_ONCE(carrier->debug_id), carrier, send_socket,
 			 atomic_read(&carrier->active_sends), len);
 
@@ -1309,7 +1333,7 @@ ssize_t stcp_carrier_send(
 		vector.iov_base = (void *)(data + position);
 		vector.iov_len = len - position;
 		if (trace_send)
-		pr_emerg("stcp-xconnect: TX03 kernel-send-enter cid=%llu carrier=%px socket=%px pos=%zu remain=%zu\n",
+		pr_debug("stcp-xconnect: TX03 kernel-send-enter cid=%llu carrier=%px socket=%px pos=%zu remain=%zu\n",
 			 READ_ONCE(carrier->debug_id), carrier, send_socket, position, len - position);
 		ret = kernel_sendmsg(
 			send_socket,
@@ -1319,7 +1343,7 @@ ssize_t stcp_carrier_send(
 			len - position
 		);
 		if (trace_send)
-		pr_emerg("stcp-xconnect: TX04 kernel-send-exit cid=%llu carrier=%px ret=%d pos=%zu\n",
+		pr_debug("stcp-xconnect: TX04 kernel-send-exit cid=%llu carrier=%px ret=%d pos=%zu\n",
 			 READ_ONCE(carrier->debug_id), carrier, ret, position);
 		if (ret < 0) {
 			send_result = ret;
@@ -1335,20 +1359,20 @@ ssize_t stcp_carrier_send(
 		if (atomic_dec_and_test(&carrier->active_sends))
 			wake_up_all(&carrier->send_wait);
 		if (trace_send)
-		pr_emerg("stcp-xconnect: TX05 send-done cid=%llu carrier=%px result=%zd bytes=%zu active=%d\n",
+		pr_debug("stcp-xconnect: TX05 send-done cid=%llu carrier=%px result=%zd bytes=%zu active=%d\n",
 			 READ_ONCE(carrier->debug_id), carrier, send_result, position,
 			 atomic_read(&carrier->active_sends));
 	}
 
 	if (send_result < 0) {
 		stcp_carrier_record_terminal_error(carrier, (int)send_result);
-		pr_emerg("stcp-xconnect: TX06 send-return-error cid=%llu carrier=%px error=%zd terminal=%d connected=%d\n",
+		pr_debug("stcp-xconnect: TX06 send-return-error cid=%llu carrier=%px error=%zd terminal=%d connected=%d\n",
 			 READ_ONCE(carrier->debug_id), carrier, send_result,
 			 atomic_read(&carrier->terminal_error), READ_ONCE(carrier->connected));
 		return send_result;
 	}
 	if (READ_ONCE(stcp_verbose_debug))
-	pr_emerg("stcp-xconnect: TX06 send-return-ok cid=%llu carrier=%px bytes=%zu\n",
+	pr_debug("stcp-xconnect: TX06 send-return-ok cid=%llu carrier=%px bytes=%zu\n",
 		 READ_ONCE(carrier->debug_id), carrier, position);
 	return (ssize_t)position;
 }

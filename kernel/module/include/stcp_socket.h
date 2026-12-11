@@ -4,6 +4,7 @@
 #include <linux/wait.h>
 #include <linux/atomic.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <linux/list.h>
 #include <linux/types.h>
@@ -19,9 +20,10 @@ struct stcp_sock {
 
 	struct delayed_work retransmit_work;
 	bool retransmit_work_started;
+	spinlock_t retransmit_lock;
+	bool retransmit_stopped;
 
-	/* Crash/lifetime instrumentation.  These fields do not participate in
-	 * protocol decisions; they only make teardown races visible in dmesg. */
+	/* Crash/lifetime instrumentation.  The teardown flag also gates retransmit admission. */
 	u64 lifetime_id;
 	bool teardown_started;
 	atomic_t retransmit_callbacks;

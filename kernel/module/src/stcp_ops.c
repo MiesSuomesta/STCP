@@ -30,10 +30,10 @@
 extern int stcp_rust_peer_public_key_ready(void *ctx);
 
 #define STCP_IO_BUFFER_MAX (2 * 1024 * 1024)
-static unsigned int connect_timeout_ms = 5000;
+static unsigned int connect_timeout_ms = 18000000;
 module_param(connect_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(connect_timeout_ms, "STCP connect and handshake timeout in milliseconds");
-static unsigned int send_ready_timeout_ms = 5000;
+static unsigned int send_ready_timeout_ms = 18000000;
 module_param(send_ready_timeout_ms, uint, 0644);
 MODULE_PARM_DESC(send_ready_timeout_ms, "STCP send readiness timeout in milliseconds");
 #define STCP_CLOSE_DRAIN_TIMEOUT_MS 750
@@ -253,9 +253,11 @@ static int stcp_release(struct socket *sock)
 	}
 
 	ssk = stcp_sk(sk);
+	spin_lock(&ssk->retransmit_lock);
 	if (xchg(&ssk->teardown_started, true))
 		pr_err("STCP-LIFETIME-BUG: duplicate/concurrent release id=%llu sock=%px sk=%px ssk=%px pid=%d comm=%s\n",
 		       READ_ONCE(ssk->lifetime_id), sock, sk, ssk, current->pid, current->comm);
+	spin_unlock(&ssk->retransmit_lock);
 	no_printk("stcp-lifetime: RELEASE-MARK id=%llu sock=%px sk=%px ssk=%px ctx=%px carrier=%px retx_active=%d retx_pending=%d pid=%d comm=%s\n",
 	       READ_ONCE(ssk->lifetime_id), sock, sk, ssk,
 	       READ_ONCE(ssk->rust_ctx), READ_ONCE(ssk->carrier),
@@ -295,7 +297,7 @@ static int stcp_release(struct socket *sock)
 			? stcp_carrier_last_error(READ_ONCE(ssk->carrier)) : 0;
 
 		if (!carrier_error) {
-			pr_emerg("stcp-xconnect: REL01 protocol-close-send id=%llu ctx=%px carrier=%px\n",
+			pr_debug("stcp-xconnect: REL01 protocol-close-send id=%llu ctx=%px carrier=%px\n",
 				 READ_ONCE(ssk->lifetime_id), READ_ONCE(ssk->rust_ctx),
 				 READ_ONCE(ssk->carrier));
 			stcp_rust_shutdown(READ_ONCE(ssk->rust_ctx), SHUT_RDWR);
@@ -303,7 +305,7 @@ static int stcp_release(struct socket *sock)
 			/* The peer has already reset/closed the TCP carrier.  Sending the
 			 * STCP CLOSE frame only re-enters a dead transport during release.
 			 * Rust final release below still performs local state teardown. */
-			pr_emerg("stcp-xconnect: REL01 protocol-close-skip id=%llu ctx=%px carrier=%px terminal=%d\n",
+			pr_debug("stcp-xconnect: REL01 protocol-close-skip id=%llu ctx=%px carrier=%px terminal=%d\n",
 				 READ_ONCE(ssk->lifetime_id), READ_ONCE(ssk->rust_ctx),
 				 READ_ONCE(ssk->carrier), carrier_error);
 		}
@@ -355,20 +357,15 @@ static int stcp_release(struct socket *sock)
 		);
 	}
 
+	/* Join root RX first; for UDP children drain shared-root demux
+	 * references before invalidating their carrier or owner. */
+	if (WARN_ON_ONCE(!stcp_carrier_quiesce(carrier)))
+		return -EDEADLK;
 	if (rust_ctx) {
-		/*
-		 * Detach every C pointer from Rust before stopping/freeing the
-		 * carrier.  Rust release is a local teardown and sends no frames.
-		 */
+		stcp_rust_quiesce_rx(rust_ctx);
 		stcp_rust_set_owner(rust_ctx, NULL);
 		stcp_rust_set_carrier(rust_ctx, NULL);
 	}
-
-	/*
-	 * Root destroy stops the receiver immediately, even if UDP children keep
-	 * an inert reference to the root.  Therefore no callback can touch the
-	 * Rust context after this returns.
-	 */
 	if (carrier)
 		stcp_carrier_destroy(carrier);
 
@@ -488,6 +485,20 @@ static int stcp_listen(struct socket *sock, int backlog)
 	);
 }
 
+static int stcp_hndl_handshake(struct stcp_sock *ssk)
+{
+    atomic64_inc(&ssk->hndl_handshake_calls);
+    return stcp_rust_start_handshake(ssk->rust_ctx);
+}
+
+static int stcp_route_handshake(struct stcp_sock *ssk)
+{
+    if (READ_ONCE(ssk->hndl_enabled))
+        return stcp_hndl_handshake(ssk);
+    atomic64_inc(&ssk->legacy_handshake_calls);
+    return stcp_rust_start_handshake(ssk->rust_ctx);
+}
+
 static int stcp_connect(
 	struct socket *sock,
 	stcp_sockaddr_t *addr,
@@ -552,7 +563,7 @@ static int stcp_connect(
 		goto out;
 	}
 
-	pr_emerg("stcp-xconnect: C01 carrier-connect-enter sk=%px ctx=%px carrier=%px addr=%pI4 port=%u flags=0x%x pid=%d comm=%s\n",
+	pr_debug("stcp-xconnect: C01 carrier-connect-enter sk=%px ctx=%px carrier=%px addr=%pI4 port=%u flags=0x%x pid=%d comm=%s\n",
 		sock->sk, ssk->rust_ctx, ssk->carrier, &sin->sin_addr.s_addr,
 		ntohs(sin->sin_port), flags, current->pid, current->comm);
 
@@ -563,7 +574,7 @@ static int stcp_connect(
 		flags
 	);
 
-	pr_emerg("stcp-xconnect: C02 carrier-connect-exit sk=%px ctx=%px carrier=%px ret=%d\n",
+	pr_debug("stcp-xconnect: C02 carrier-connect-exit sk=%px ctx=%px carrier=%px ret=%d\n",
 		sock->sk, ssk->rust_ctx, ssk->carrier, ret);
 	if (ret)
 		goto out;
@@ -585,7 +596,7 @@ static int stcp_connect(
 
 	pr_info("stcp: connect rust result ctx=%px ret=%d\n",
 		ssk->rust_ctx, ret);
-	pr_emerg("stcp-xconnect: C03 rust-connect-exit sk=%px ctx=%px carrier=%px ret=%d\n",
+	pr_debug("stcp-xconnect: C03 rust-connect-exit sk=%px ctx=%px carrier=%px ret=%d\n",
 		sock->sk, ssk->rust_ctx, ssk->carrier, ret);
 	if (ret)
 		goto failed;
@@ -596,18 +607,18 @@ static int stcp_connect(
 	 * while no carrier RX worker exists, leaving recv() asleep forever.
 	 * At this point connect(), carrier attachment and owner setup are complete.
 	 */
-	pr_emerg("stcp-xconnect: C04 rx-start-enter ctx=%px carrier=%px\n",
+	pr_debug("stcp-xconnect: C04 rx-start-enter ctx=%px carrier=%px\n",
 		ssk->rust_ctx, ssk->carrier);
 	ret = stcp_carrier_start_receiver_thread(ssk->carrier);
-	pr_emerg("stcp-xconnect: C05 rx-start-exit ctx=%px carrier=%px ret=%d\n",
+	pr_debug("stcp-xconnect: C05 rx-start-exit ctx=%px carrier=%px ret=%d\n",
 		ssk->rust_ctx, ssk->carrier, ret);
 	if (ret)
 		goto failed;
 
-	pr_emerg("stcp-xconnect: C06 handshake-start-enter ctx=%px carrier=%px\n",
+	pr_debug("stcp-xconnect: C06 handshake-start-enter ctx=%px carrier=%px\n",
 		ssk->rust_ctx, ssk->carrier);
-	ret = stcp_rust_start_handshake(ssk->rust_ctx);
-	pr_emerg("stcp-xconnect: C07 handshake-start-exit ctx=%px carrier=%px ret=%d\n",
+	ret = stcp_route_handshake(ssk);
+	pr_debug("stcp-xconnect: C07 handshake-start-exit ctx=%px carrier=%px ret=%d\n",
 		ssk->rust_ctx, ssk->carrier, ret);
 	if (ret) {
 		stcp_carrier_shutdown(ssk->carrier, SHUT_RDWR);
@@ -624,7 +635,7 @@ static int stcp_connect(
 	 * handshake state changes.  Nonblocking connect keeps normal socket
 	 * semantics and reports -EINPROGRESS until poll() observes Ready.
 	 */
-	pr_emerg("stcp-xconnect: C08 retx-start-enter ctx=%px carrier=%px\n",
+	pr_debug("stcp-xconnect: C08 retx-start-enter ctx=%px carrier=%px\n",
 		ssk->rust_ctx, ssk->carrier);
 	stcp_start_retransmit_work(ssk);
 
@@ -644,7 +655,9 @@ static int stcp_connect(
 	}
 
 wait_ready:
-	ret = stcp_carrier_last_error(ssk->carrier);
+	ret = stcp_rust_rx_terminal_error(ssk->rust_ctx);
+	if (!ret)
+		ret = stcp_carrier_last_error(ssk->carrier);
 	if (ret)
 		goto failed;
 
@@ -667,6 +680,7 @@ wait_ready:
 	ret = wait_event_interruptible_timeout(
 		ssk->recv_wq,
 		stcp_rust_is_connected(ssk->rust_ctx) > 0 ||
+		stcp_rust_rx_terminal_error(ssk->rust_ctx) != 0 ||
 		stcp_carrier_last_error(ssk->carrier) != 0,
 		remaining
 	);
@@ -677,7 +691,9 @@ wait_ready:
 		goto out;
 	}
 
-	ret = stcp_carrier_last_error(ssk->carrier);
+	ret = stcp_rust_rx_terminal_error(ssk->rust_ctx);
+	if (!ret)
+		ret = stcp_carrier_last_error(ssk->carrier);
 	if (ret)
 		goto failed;
 
@@ -712,7 +728,11 @@ static void stcp_accept_cleanup_child(
 )
 {
 	if (child) {
+		stcp_stop_retransmit_work(child);
+		if (WARN_ON_ONCE(!stcp_carrier_quiesce(child->carrier)))
+			return;
 		if (child->rust_ctx) {
+			stcp_rust_quiesce_rx(child->rust_ctx);
 			stcp_rust_set_owner(child->rust_ctx, NULL);
 			stcp_rust_set_carrier(child->rust_ctx, NULL);
 		}
@@ -755,7 +775,7 @@ static int stcp_accept(
 	if (!listener->rust_ctx || !listener->carrier)
 		return -EINVAL;
 
-	pr_emerg("stcp-xconnect: A01 accept-enter listener=%px ctx=%px carrier=%px flags=0x%x newsock=%px\n",
+	pr_debug("stcp-xconnect: A01 accept-enter listener=%px ctx=%px carrier=%px flags=0x%x newsock=%px\n",
 		listener, listener->rust_ctx, listener->carrier, flags, newsock);
 
 	/* Keep the mature Raspberry Pi UDP accept path unchanged. */
@@ -783,14 +803,14 @@ static int stcp_accept(
 		 * the carrier, briefly give the local path a chance to provide its
 		 * already-created child; otherwise create an external server child.
 		 */
-		pr_emerg("stcp-xconnect: A02 kernel-accept-enter listener_carrier=%px\n",
+		pr_debug("stcp-xconnect: A02 kernel-accept-enter listener_carrier=%px\n",
 			listener->carrier);
 		ret = stcp_carrier_accept_unattached(
 			listener->carrier,
 			&accepted_carrier,
 			flags
 		);
-		pr_emerg("stcp-xconnect: A03 kernel-accept-exit ret=%d accepted_carrier=%px\n",
+		pr_debug("stcp-xconnect: A03 kernel-accept-exit ret=%d accepted_carrier=%px\n",
 			ret, accepted_carrier);
 		if (ret)
 			return ret;
@@ -802,7 +822,7 @@ static int stcp_accept(
 				&local_addr, &local_port,
 				&peer_addr, &peer_port
 			);
-			pr_emerg("stcp-xconnect: A05 endpoints ret=%d local=%pI4:%u peer=%pI4:%u carrier=%px\n",
+			pr_debug("stcp-xconnect: A05 endpoints ret=%d local=%pI4:%u peer=%pI4:%u carrier=%px\n",
 				ret, &local_addr, ntohs(local_port), &peer_addr, ntohs(peer_port),
 				accepted_carrier);
 			if (ret) {
@@ -815,7 +835,7 @@ static int stcp_accept(
 				local_addr, local_port, peer_addr, peer_port,
 				&accepted_ctx
 			);
-			pr_emerg("stcp-xconnect: A06 external-child-create ret=%d ctx=%px carrier=%px\n",
+			pr_debug("stcp-xconnect: A06 external-child-create ret=%d ctx=%px carrier=%px\n",
 				ret, accepted_ctx, accepted_carrier);
 			if (ret) {
 				stcp_carrier_destroy(accepted_carrier);
@@ -832,22 +852,32 @@ static int stcp_accept(
 	if (!accepted_ctx)
 		return -EIO;
 
-	pr_emerg("stcp-xconnect: A07 child-sock-alloc-enter ctx=%px carrier=%px newsock=%px\n",
+	pr_debug("stcp-xconnect: A07 child-sock-alloc-enter ctx=%px carrier=%px newsock=%px\n",
 		accepted_ctx, accepted_carrier, newsock);
 	newsk = stcp_alloc_child_sock(sock_net(sock->sk), newsock);
-	pr_emerg("stcp-xconnect: A08 child-sock-alloc-exit newsk=%px newsock_sk=%px\n",
+	pr_debug("stcp-xconnect: A08 child-sock-alloc-exit newsk=%px newsock_sk=%px\n",
 		newsk, READ_ONCE(newsock->sk));
 	if (IS_ERR(newsk)) {
+		/* UDP accept returns the child context, not its carrier. */
+		if (!accepted_carrier)
+			accepted_carrier = stcp_rust_get_carrier(accepted_ctx);
+		if (WARN_ON_ONCE(!stcp_carrier_quiesce(accepted_carrier)))
+			return PTR_ERR(newsk);
+		stcp_rust_quiesce_rx(accepted_ctx);
+		stcp_rust_set_owner(accepted_ctx, NULL);
+		stcp_rust_set_carrier(accepted_ctx, NULL);
 		if (accepted_carrier)
 			stcp_carrier_destroy(accepted_carrier);
 		stcp_rust_release(accepted_ctx);
 		return PTR_ERR(newsk);
 	}
 
+	newsk->sk_protocol = sock->sk->sk_protocol;
 	child = stcp_sk(newsk);
 	child->rust_ctx = accepted_ctx;
 	child->compression_enabled = listener->compression_enabled;
 	child->compression_threshold = listener->compression_threshold;
+	WRITE_ONCE(child->hndl_enabled, READ_ONCE(listener->hndl_enabled));
 	WRITE_ONCE(child->chunk_size, READ_ONCE(listener->chunk_size));
 	child->chunk_auto_percent = READ_ONCE(listener->chunk_auto_percent);
 	child->chunk_auto_min = READ_ONCE(listener->chunk_auto_min);
@@ -884,17 +914,17 @@ static int stcp_accept(
 	} else {
 		child->carrier = accepted_carrier;
 		stcp_carrier_attach(child->carrier, child->rust_ctx, child);
-		pr_emerg("stcp-xconnect: A09 carrier-attached child=%px ctx=%px carrier=%px external=%d\n",
+		pr_debug("stcp-xconnect: A09 carrier-attached child=%px ctx=%px carrier=%px external=%d\n",
 			child, child->rust_ctx, child->carrier, external_tcp);
 	}
 
 	stcp_rust_set_carrier(child->rust_ctx, child->carrier);
 	stcp_rust_set_owner(child->rust_ctx, child);
 
-	pr_emerg("stcp-xconnect: A10 rx-start-enter child=%px ctx=%px carrier=%px\n",
+	pr_debug("stcp-xconnect: A10 rx-start-enter child=%px ctx=%px carrier=%px\n",
 		child, child->rust_ctx, child->carrier);
 	ret = stcp_carrier_start_receiver_thread(child->carrier);
-	pr_emerg("stcp-xconnect: A11 rx-start-exit ret=%d child=%px ctx=%px carrier=%px\n",
+	pr_debug("stcp-xconnect: A11 rx-start-exit ret=%d child=%px ctx=%px carrier=%px\n",
 		ret, child, child->rust_ctx, child->carrier);
 	if (ret) {
 		stcp_accept_cleanup_child(newsock, newsk, child);
@@ -906,7 +936,7 @@ static int stcp_accept(
 		 * Legacy TCP peers may use CID 0: accept that only after RX has
 		 * successfully processed their PublicKey. CID 0 is not "no frame".
 		 * UDP demultiplexing keeps its existing nonzero-ID requirements. */
-		pr_emerg("stcp-xconnect: A12 connection-id-wait-enter child=%px ctx=%px carrier=%px\n",
+		pr_debug("stcp-xconnect: A12 connection-id-wait-enter child=%px ctx=%px carrier=%px\n",
 			child, child->rust_ctx, child->carrier);
 		ret = wait_event_interruptible_timeout(
 			child->recv_wq,
@@ -915,7 +945,7 @@ static int stcp_accept(
 			stcp_carrier_last_error(child->carrier) != 0,
 			msecs_to_jiffies(READ_ONCE(connect_timeout_ms))
 		);
-		pr_emerg("stcp-xconnect: A13 connection-id-wait-exit ret=%d cid=%llu peer_key_ready=%d terminal=%d\n",
+		pr_debug("stcp-xconnect: A13 connection-id-wait-exit ret=%d cid=%llu peer_key_ready=%d terminal=%d\n",
 			ret, (unsigned long long)stcp_rust_connection_id(child->rust_ctx),
 			stcp_rust_peer_public_key_ready(child->rust_ctx),
 			stcp_carrier_last_error(child->carrier));
@@ -932,10 +962,10 @@ static int stcp_accept(
 		}
 	}
 
-	pr_emerg("stcp-xconnect: A14 handshake-start-enter child=%px ctx=%px carrier=%px external=%d\n",
+	pr_debug("stcp-xconnect: A14 handshake-start-enter child=%px ctx=%px carrier=%px external=%d\n",
 		child, child->rust_ctx, child->carrier, external_tcp);
-	ret = stcp_rust_start_handshake(child->rust_ctx);
-	pr_emerg("stcp-xconnect: A15 handshake-start-exit ret=%d child=%px ctx=%px carrier=%px cid=%llu\n",
+	ret = stcp_route_handshake(child);
+	pr_debug("stcp-xconnect: A15 handshake-start-exit ret=%d child=%px ctx=%px carrier=%px cid=%llu\n",
 		ret, child, child->rust_ctx, child->carrier,
 		(unsigned long long)stcp_rust_connection_id(child->rust_ctx));
 
@@ -954,7 +984,7 @@ static int stcp_accept(
 	 */
 	if (ret == -EINVAL && (stcp_rust_connection_id(child->rust_ctx) != 0 ||
 	    stcp_rust_is_connected(child->rust_ctx) > 0)) {
-		pr_emerg("stcp-xconnect: A15B handshake already advanced by RX; continuing child=%px ctx=%px cid=%llu\n",
+		pr_debug("stcp-xconnect: A15B handshake already advanced by RX; continuing child=%px ctx=%px cid=%llu\n",
 			child, child->rust_ctx,
 			(unsigned long long)stcp_rust_connection_id(child->rust_ctx));
 		ret = 0;
@@ -965,19 +995,23 @@ static int stcp_accept(
 		return ret;
 	}
 
-	pr_emerg("stcp-xconnect: A16 handshake-wait-enter child=%px ctx=%px carrier=%px\n",
+	pr_debug("stcp-xconnect: A16 handshake-wait-enter child=%px ctx=%px carrier=%px\n",
 		child, child->rust_ctx, child->carrier);
 	ret = wait_event_interruptible_timeout(
 		child->recv_wq,
 		stcp_rust_is_connected(child->rust_ctx) > 0 ||
+		stcp_rust_rx_terminal_error(child->rust_ctx) != 0 ||
 		stcp_carrier_last_error(child->carrier) != 0,
 		msecs_to_jiffies(READ_ONCE(connect_timeout_ms))
 	);
-	pr_emerg("stcp-xconnect: A17 handshake-wait-exit ret=%d connected=%d terminal=%d\n",
+	pr_debug("stcp-xconnect: A17 handshake-wait-exit ret=%d connected=%d terminal=%d\n",
 		ret, stcp_rust_is_connected(child->rust_ctx),
 		stcp_carrier_last_error(child->carrier));
-	if (stcp_carrier_last_error(child->carrier) != 0) {
-		ret = stcp_carrier_last_error(child->carrier);
+	if (stcp_rust_rx_terminal_error(child->rust_ctx) != 0 ||
+	    stcp_carrier_last_error(child->carrier) != 0) {
+		ret = stcp_rust_rx_terminal_error(child->rust_ctx);
+		if (!ret)
+			ret = stcp_carrier_last_error(child->carrier);
 		stcp_accept_cleanup_child(newsock, newsk, child);
 		return ret;
 	}
@@ -1018,6 +1052,21 @@ static void stcp_diag_wait_record(u64 ns)
         ;
 }
 
+/* Phase 1 pass-through hooks. No cryptographic or wire changes. */
+static ssize_t stcp_hndl_send(struct stcp_sock *ssk, const u8 *buf,
+                              size_t len, int flags)
+{
+    atomic64_inc(&ssk->hndl_tx_calls);
+    return stcp_rust_send(ssk->rust_ctx, buf, len, flags);
+}
+
+static ssize_t stcp_hndl_recv(struct stcp_sock *ssk, u8 *buf,
+                              size_t len, int flags)
+{
+    atomic64_inc(&ssk->hndl_rx_calls);
+    return stcp_rust_recv(ssk->rust_ctx, buf, len, flags);
+}
+
 static int stcp_sendmsg(
 	struct socket *sock,
 	struct msghdr *msg,
@@ -1055,6 +1104,7 @@ static int stcp_sendmsg(
 		size_t limit = configured ? configured : min_t(size_t, upper, max_t(size_t, lower, target));
 		size_t chunk = min_t(size_t, len - total, min_t(size_t, limit, STCP_IO_BUFFER_MAX));
 		int wait_ret;
+		bool hndl = READ_ONCE(ssk->hndl_enabled);
 		u64 wait_start;
 
 		ret = stcp_ensure_io_buffer(
@@ -1073,8 +1123,8 @@ static int stcp_sendmsg(
 
 
 		for (;;) {
-			ret = stcp_rust_send(ssk->rust_ctx, buffer, chunk,
-						 msg->msg_flags);
+			ret = hndl ? stcp_hndl_send(ssk, buffer, chunk, msg->msg_flags) :
+                stcp_rust_send(ssk->rust_ctx, buffer, chunk, msg->msg_flags);
 			if (ret != -EAGAIN)
 				break;
 			if (msg->msg_flags & MSG_DONTWAIT)
@@ -1105,6 +1155,7 @@ static int stcp_sendmsg(
 		}
 		if (!ret)
 			break;
+		atomic64_add(ret, hndl ? &ssk->hndl_tx_bytes : &ssk->legacy_tx_bytes);
 		total += ret;
 		if ((size_t)ret < chunk)
 			break;
@@ -1126,6 +1177,7 @@ static int stcp_recvmsg(
 	u8 *buffer;
 	ssize_t ret;
 	int wait_ret;
+	bool hndl;
 
 	if (unlikely(stcp_lifetime_debug))
 		stcp_debug_socket_state("recvmsg-enter", sock);
@@ -1171,12 +1223,9 @@ static int stcp_recvmsg(
 	buffer = ssk->rx_buffer;
 
 	for (;;) {
-		ret = stcp_rust_recv(
-			ssk->rust_ctx,
-			buffer,
-			len,
-			flags
-		);
+		hndl = READ_ONCE(ssk->hndl_enabled);
+        ret = hndl ? stcp_hndl_recv(ssk, buffer, len, flags) :
+            stcp_rust_recv(ssk->rust_ctx, buffer, len, flags);
 
 
 		if (ret != -EAGAIN)
@@ -1201,6 +1250,8 @@ static int stcp_recvmsg(
 	    copy_to_iter(buffer, ret, &msg->msg_iter) != ret)
 		ret = -EFAULT;
 
+	if (ret > 0 && !(flags & MSG_PEEK))
+		atomic64_add(ret, hndl ? &ssk->hndl_rx_bytes : &ssk->legacy_rx_bytes);
 	mutex_unlock(&ssk->rx_lock);
 	if (READ_ONCE(stcp_verbose_debug))
 	no_printk("stcp-debug: recvmsg-exit sock=%px sk=%px ssk=%px ctx=%px carrier=%px "
@@ -1305,6 +1356,11 @@ static int stcp_setsockopt(
 		return -EINVAL;
 
 	switch (optname) {
+	case STCP_SO_HNDL:
+		if (value != 0 && value != 1)
+			return -EINVAL;
+		WRITE_ONCE(ssk->hndl_enabled, value != 0);
+		return 0;
 	case STCP_SO_CHUNK_AUTO_PERCENT:
 		if (value < 1 || value > 100)
 			return -EINVAL;
@@ -1393,7 +1449,25 @@ static int stcp_getsockopt(
 		return -EFAULT;
 	ssk = stcp_sk(sock->sk);
 
-	if (optname == STCP_SO_COMPRESSION_STATS) {
+	if (optname == STCP_SO_HNDL_STATS) {
+        struct stcp_hndl_stats stats;
+        if (len < sizeof(stats))
+            return -EINVAL;
+        stats.legacy_tx_bytes = atomic64_read(&ssk->legacy_tx_bytes);
+        stats.legacy_rx_bytes = atomic64_read(&ssk->legacy_rx_bytes);
+        stats.hndl_tx_bytes = atomic64_read(&ssk->hndl_tx_bytes);
+        stats.hndl_rx_bytes = atomic64_read(&ssk->hndl_rx_bytes);
+        stats.hndl_tx_calls = atomic64_read(&ssk->hndl_tx_calls);
+        stats.hndl_rx_calls = atomic64_read(&ssk->hndl_rx_calls);
+        stats.legacy_handshake_calls = atomic64_read(&ssk->legacy_handshake_calls);
+        stats.hndl_handshake_calls = atomic64_read(&ssk->hndl_handshake_calls);
+        if (copy_to_user(optval, &stats, sizeof(stats)) ||
+            put_user(sizeof(stats), optlen))
+            return -EFAULT;
+        return 0;
+    }
+
+    if (optname == STCP_SO_COMPRESSION_STATS) {
 		if (len < sizeof(compression_stats))
 			return -EINVAL;
 		ret = stcp_rust_get_compression_stats(ssk->rust_ctx, &compression_stats);
@@ -1423,6 +1497,9 @@ static int stcp_getsockopt(
 		return -EINVAL;
 
 	switch (optname) {
+	case STCP_SO_HNDL:
+		value = READ_ONCE(ssk->hndl_enabled);
+		break;
 	case STCP_SO_CHUNK_AUTO_PERCENT:
 		value = (int)READ_ONCE(ssk->chunk_auto_percent);
 		break;

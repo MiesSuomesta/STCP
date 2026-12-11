@@ -2,7 +2,9 @@
 #define STCP_SOCKET_H
 
 #include <linux/wait.h>
+#include <linux/atomic.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <linux/list.h>
 #include <linux/types.h>
@@ -18,9 +20,10 @@ struct stcp_sock {
 
 	struct delayed_work retransmit_work;
 	bool retransmit_work_started;
+	spinlock_t retransmit_lock;
+	bool retransmit_stopped;
 
-	/* Crash/lifetime instrumentation.  These fields do not participate in
-	 * protocol decisions; they only make teardown races visible in dmesg. */
+	/* Crash/lifetime instrumentation.  The teardown flag also gates retransmit admission. */
 	u64 lifetime_id;
 	bool teardown_started;
 	atomic_t retransmit_callbacks;
@@ -55,6 +58,11 @@ struct stcp_sock {
 	/* default sockets follow /sys/module/stcp/parameters/default_compression_level. */
 	bool compression_level_is_default;
 	u32 compression_level;
+	bool hndl_enabled;
+	atomic64_t legacy_tx_bytes, legacy_rx_bytes;
+	atomic64_t hndl_tx_bytes, hndl_rx_bytes;
+	atomic64_t hndl_tx_calls, hndl_rx_calls;
+	atomic64_t legacy_handshake_calls, hndl_handshake_calls;
 	u32 chunk_size;
 	u32 chunk_auto_percent;
 	u32 chunk_auto_min;

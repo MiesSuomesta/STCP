@@ -5,7 +5,7 @@
 
 #define AF_STCP 45
 #define STCP_PROTO_TCP 253
-#define STCP_PROTO_UDP 254
+#define STCP_PROTO_UDP 253
 
 int main(void)
 {
@@ -25,7 +25,7 @@ int main(void)
 
 	udp_fd = socket(
 		AF_STCP,
-		SOCK_STREAM,
+		SOCK_DGRAM,
 		STCP_PROTO_UDP
 	);
 

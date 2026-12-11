@@ -5,6 +5,8 @@
 #define AF_STCP 45
 #define PF_STCP AF_STCP
 
+#define IPPROTO_STCP       253
+/* Internal Rust carrier identifiers; not public socket protocols. */
 #define STCP_PROTO_DEFAULT 0
 #define STCP_PROTO_TCP     253
 #define STCP_PROTO_UDP     254
@@ -23,6 +25,15 @@
 #define STCP_SO_CHUNK_AUTO_PERCENT     9
 #define STCP_SO_CHUNK_AUTO_MIN         10
 #define STCP_SO_CHUNK_AUTO_MAX         11
+/* Development routing only: NOT post-quantum protection. */
+#define STCP_SO_HNDL                   12
+#define STCP_SO_HNDL_STATS             13
+struct stcp_hndl_stats {
+    u64 legacy_tx_bytes, legacy_rx_bytes;
+    u64 hndl_tx_bytes, hndl_rx_bytes;
+    u64 hndl_tx_calls, hndl_rx_calls;
+    u64 legacy_handshake_calls, hndl_handshake_calls;
+};
 #define STCP_CHUNK_AUTO_PERCENT_DEFAULT 5U
 #define STCP_CHUNK_AUTO               0
 #define STCP_CHUNK_MIN                128

@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 #define AF_STCP 45
-#define STCP_PROTO_UDP 254
+#define STCP_PROTO_UDP 253
 #define TEST_SIZE (256 * 1024)
 
 static void make_addr(struct sockaddr_in *addr)
@@ -33,7 +33,7 @@ static int run_server(void)
 	int listener, fd;
 
 	make_addr(&addr);
-	listener = socket(AF_STCP, SOCK_STREAM, STCP_PROTO_UDP);
+	listener = socket(AF_STCP, SOCK_DGRAM, STCP_PROTO_UDP);
 	if (listener < 0) { perror("reliability socket"); return 1; }
 	if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		perror("reliability bind"); return 1;
@@ -77,7 +77,7 @@ static int run_client(void)
 	if (!data) { perror("malloc"); return 1; }
 	for (i = 0; i < TEST_SIZE; ++i) data[i] = expected_byte(i);
 
-	fd = socket(AF_STCP, SOCK_STREAM, STCP_PROTO_UDP);
+	fd = socket(AF_STCP, SOCK_DGRAM, STCP_PROTO_UDP);
 	if (fd < 0) { perror("reliability socket"); return 1; }
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		perror("reliability connect"); return 1;

@@ -51,6 +51,18 @@ pub enum SocketState {
     Error,
 }
 
+/// Internal handshake phase; independent of the public socket lifecycle.
+/// Peer Done is a Classic protocol marker, not peer authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandshakePhase {
+    Initialized,
+    KeyExchange,
+    KeyDerivation,
+    DoneExchange,
+    Ready,
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Address {
     pub addr: u32,
@@ -262,6 +274,8 @@ pub struct ContextInner {
     pub crypto: CryptoContext,
     pub role: Role,
     pub peer_handshake_done: bool,
+    pub handshake_peer_key: Option<[u8; 32]>,
+    pub(crate) handshake_phase: HandshakePhase,
     pub tx_control_nonce: u64,
     pub control_replay: crate::control::ReplayWindow,
     pub tx_nonce: u64,
@@ -284,7 +298,7 @@ pub struct ContextInner {
     pub rx_app_data: ByteQueue,
     pub rx_message_ready: bool,
     pub rx_paused: bool,
-    pub rx_partial_started_ms: Option<u64>,
+    pub(crate) rx_partial: crate::rx_policy::PartialRx,
     pub rx_terminal_errno: i32,
     pub peer_eof: bool,
     pub carrier: usize,
@@ -309,17 +323,13 @@ pub struct StcpContext {
      * context from UDP_SESSIONS first, then waits for this count to drain. */
     pub udp_demux_refs: AtomicUsize,
     pub inner: SpinLock<ContextInner>,
-    // Drop buffers before returning the admission reservation.
-    _rx_lease: crate::rx_policy::SessionLease,
 }
 
 impl StcpContext {
     pub fn new(proto: u8) -> Result<Self, crate::error::StcpError> {
-        let rx_lease = crate::rx_policy::SessionLease::acquire()?;
         let crypto = CryptoContext::new()?;
 
         Ok(Self {
-            _rx_lease: rx_lease,
             proto,
             parser_busy: AtomicBool::new(false),
             parser_pending: AtomicBool::new(false),
@@ -335,6 +345,8 @@ impl StcpContext {
                 crypto,
                 role: Role::Client,
                 peer_handshake_done: false,
+                handshake_peer_key: None,
+                handshake_phase: HandshakePhase::Initialized,
                 tx_control_nonce: 0,
                 control_replay: crate::control::ReplayWindow::new(),
                 tx_nonce: 0,
@@ -357,7 +369,7 @@ impl StcpContext {
                 rx_app_data: ByteQueue::new(),
                 rx_message_ready: false,
                 rx_paused: false,
-                rx_partial_started_ms: None,
+                rx_partial: crate::rx_policy::PartialRx::default(),
                 rx_terminal_errno: 0,
                 peer_eof: false,
                 carrier: 0,
@@ -381,11 +393,9 @@ impl StcpContext {
         peer: Address,
         shared: SharedConnection,
     ) -> Result<Self, crate::error::StcpError> {
-        let rx_lease = crate::rx_policy::SessionLease::acquire()?;
         let crypto = CryptoContext::new()?;
 
         Ok(Self {
-            _rx_lease: rx_lease,
             proto,
             parser_busy: AtomicBool::new(false),
             parser_pending: AtomicBool::new(false),
@@ -404,6 +414,8 @@ impl StcpContext {
                 crypto,
                 role: Role::Server,
                 peer_handshake_done: false,
+                handshake_peer_key: None,
+                handshake_phase: HandshakePhase::Initialized,
                 tx_control_nonce: 0,
                 control_replay: crate::control::ReplayWindow::new(),
                 tx_nonce: 0,
@@ -426,7 +438,7 @@ impl StcpContext {
                 rx_app_data: ByteQueue::new(),
                 rx_message_ready: false,
                 rx_paused: false,
-                rx_partial_started_ms: None,
+                rx_partial: crate::rx_policy::PartialRx::default(),
                 rx_terminal_errno: 0,
                 peer_eof: false,
                 carrier: 0,

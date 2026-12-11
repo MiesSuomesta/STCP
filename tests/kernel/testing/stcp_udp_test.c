@@ -7,7 +7,7 @@
 #include <unistd.h>
 
 #define AF_STCP 45
-#define STCP_PROTO_UDP 254
+#define STCP_PROTO_UDP 253
 
 static void make_addr(struct sockaddr_in *addr)
 {
@@ -24,7 +24,7 @@ static int run_server(int clients)
 	int i;
 
 	make_addr(&addr);
-	listener = socket(AF_STCP, SOCK_STREAM, STCP_PROTO_UDP);
+	listener = socket(AF_STCP, SOCK_DGRAM, STCP_PROTO_UDP);
 	if (listener < 0) { perror("udp socket"); return 1; }
 	if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		perror("udp bind"); return 1;
@@ -57,7 +57,7 @@ static int run_client(const char *message)
 	ssize_t n;
 
 	make_addr(&addr);
-	fd = socket(AF_STCP, SOCK_STREAM, STCP_PROTO_UDP);
+	fd = socket(AF_STCP, SOCK_DGRAM, STCP_PROTO_UDP);
 	if (fd < 0) { perror("udp socket"); return 1; }
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		perror("udp connect"); return 1;

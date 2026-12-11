@@ -19,6 +19,8 @@ struct stcp_carrier *stcp_carrier_create(
 	void *owner
 );
 
+bool stcp_carrier_quiesce(struct stcp_carrier *carrier);
+
 void stcp_carrier_destroy(
 	struct stcp_carrier *carrier
 );

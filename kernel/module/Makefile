@@ -173,7 +173,7 @@ clean:
 distclean: clean
 	rm -rf "$(RUST_DIR)/target"
 
-TEST_DIR              := $(PWD)/testing
+TEST_DIR := $(TEST_ROOT)/testing
 TEST_BASIC_SRC        := $(TEST_DIR)/stcp_test.c
 TEST_BASIC_BIN        := $(TEST_DIR)/stcp_test
 TEST_LARGE_SRC        := $(TEST_DIR)/stcp_large_test.c

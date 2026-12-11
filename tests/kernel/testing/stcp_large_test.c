@@ -32,8 +32,10 @@ static int server(void)
 
     make_addr(&addr);
     buffer = malloc(TEST_SIZE);
-    if (!buffer)
+    if (!buffer) {
+        perror("server setup: Malloc");
         return 1;
+    }
 
     listener = socket(AF_STCP, SOCK_STREAM, STCP_PROTO_ID);
     if (listener < 0 ||

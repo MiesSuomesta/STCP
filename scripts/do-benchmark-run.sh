@@ -27,9 +27,9 @@ do
         mkdir -p "$tmp"
 
         cd "$tmp"
-        bash /srv/stcp-project/utilities/scripts/netconsole/enable-netconsole.sh
-        bash /srv/stcp-project/STCP/do-full-run.sh "${FULL_RUN_ARGS[@]}"
-        bash /srv/stcp-project/utilities/scripts/stcp-postmortem.sh
-        cp -v ./*.zip /srv/stcp-project/
+        bash /srv/stcp-project-quantum/utilities/scripts/netconsole/enable-netconsole.sh
+        bash /srv/stcp-project-quantum/STCP/do-full-run.sh "${FULL_RUN_ARGS[@]}"
+        bash /srv/stcp-project-quantum/utilities/scripts/stcp-postmortem.sh
+        cp -v ./*.zip /srv/stcp-project-quantum/
     ) |& ts "[Benchmark round $r / $ROUNDS :: %Y-%m-%d %H:%M:%S] "
 done

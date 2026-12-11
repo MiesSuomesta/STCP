@@ -161,7 +161,7 @@ fn extract_next_wire_frame(ctx: &StcpContext, queue: &SpinLock<ByteQueue>) -> Re
         let header = {
             let mut wire = queue.lock();
             if wire.len() < STCP_HEADER_LEN {
-                let partial = !wire.is_empty(); drop(wire);
+                let partial = wire.len(); drop(wire);
                 observe_partial_frame(ctx, partial);
                 return Ok(None);
             }
@@ -177,7 +177,7 @@ fn extract_next_wire_frame(ctx: &StcpContext, queue: &SpinLock<ByteQueue>) -> Re
             }
             let frame_len = STCP_HEADER_LEN.checked_add(header.payload_len).ok_or(StcpError::Protocol)?;
             if wire.len() < frame_len {
-                drop(wire); observe_partial_frame(ctx, true); return Ok(None);
+                let partial = wire.len(); drop(wire); observe_partial_frame(ctx, partial); return Ok(None);
             }
             header
         };
@@ -214,7 +214,7 @@ fn extract_next_wire_frame(ctx: &StcpContext, queue: &SpinLock<ByteQueue>) -> Re
                     }
                 }
         };
-        observe_partial_frame(ctx, false);
+        clear_partial_frame(ctx);
         return Ok(Some(WireFrame { header, payload }));
     }
 }
@@ -615,6 +615,13 @@ pub fn start_handshake(ctx: &StcpContext) -> Result<(), StcpError> {
         }
     }
 
+    {
+        let mut inner = ctx.inner.lock();
+        if inner.state == SocketState::Handshake &&
+            inner.handshake_phase == crate::state::HandshakePhase::Initialized {
+            inner.handshake_phase = crate::state::HandshakePhase::KeyExchange;
+        }
+    }
     let result = send_public_key(ctx);
     crate::carrier::debug_event(309, ctx, result.is_ok() as usize, 0);
 
@@ -778,6 +785,7 @@ fn process_handshake_frames(ctx: &StcpContext) -> Result<(), StcpError> {
 fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
     let (shared,side)=connection_for_handshake(ctx)?; let queue=incoming_queue(&shared,side);
     let mut received_key:Option<[u8;PUBLIC_KEY_WIRE_LEN]>=None; let mut received_done=false;
+    let udp = ctx.proto == 254;
     loop {
         // STCP_HANDSHAKE_DONE_BEFORE_KEY
         // RX can derive keys and send Done before accept emits our PublicKey.
@@ -793,23 +801,42 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
         }
  let Some(frame)=extract_next_wire_frame(ctx,queue)? else { break; }; match frame.header.packet_type {
         PacketType::PublicKey => {
-            // A peer may supply its public key only once per handshake.
-            if received_key.is_some() || ctx.inner.lock().crypto.ready() {
+            if frame.payload.len()!=PUBLIC_KEY_WIRE_LEN ||
+                frame.header.flags & !(FLAG_COMPRESSION_CAPABLE) != 0 {
+                crate::carrier::debug_event(9113, ctx, 1, frame.payload.len());
                 return Err(StcpError::Protocol);
             }
-            if frame.payload.len()!=PUBLIC_KEY_WIRE_LEN{return Err(StcpError::Protocol);}
-            if frame.header.flags & !(FLAG_COMPRESSION_CAPABLE) != 0 { return Err(StcpError::Protocol); }
-            if frame.header.flags & FLAG_COMPRESSION_CAPABLE != 0 {
-                ctx.inner.lock().peer_compression_capable = true;
+            let mut key = [0u8; PUBLIC_KEY_WIRE_LEN];
+            key.copy_from_slice(&frame.payload);
+            let capable = frame.header.flags & FLAG_COMPRESSION_CAPABLE != 0;
+            {
+                let mut inner = ctx.inner.lock();
+                if let Some(previous) = received_key.or(inner.handshake_peer_key) {
+                    if udp && previous == key && inner.peer_compression_capable == capable {
+                        crate::carrier::debug_event(9114, ctx, 1, 0);
+                        continue;
+                    }
+                    crate::carrier::debug_event(9113, ctx, 2, 0);
+                    return Err(StcpError::Protocol);
+                }
+                if inner.crypto.ready() { return Err(StcpError::Protocol); }
+                inner.peer_compression_capable = capable;
             }
-            let mut key=[0u8;PUBLIC_KEY_WIRE_LEN]; key.copy_from_slice(&frame.payload); crate::crypto::crypto_diag_stage_set(20); received_key=Some(key);
+            crate::crypto::crypto_diag_stage_set(20);
+            received_key = Some(key);
         }
         PacketType::HandshakeDone => {
-            // Reject duplicates within this batch and across parser passes.
-            if received_done || ctx.inner.lock().peer_handshake_done {
+            if !frame.payload.is_empty() || frame.header.flags != 0 {
+                crate::carrier::debug_event(9113, ctx, 3, frame.payload.len());
                 return Err(StcpError::Protocol);
             }
-            if !frame.payload.is_empty() { return Err(StcpError::Protocol); }
+            if received_done || ctx.inner.lock().peer_handshake_done {
+                if udp {
+                    crate::carrier::debug_event(9114, ctx, 2, 0);
+                    continue;
+                }
+                return Err(StcpError::Protocol);
+            }
             received_done = true;
 
             /* Done may precede PublicKey. The loop-level boundary check
@@ -817,9 +844,20 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
             crate::carrier::debug_event(253, ctx, queue.lock().len(), 0);
             // The next loop checks both Done and key before stopping.
         }
-        _ => { crate::carrier::debug_event(206,ctx,frame.header.packet_type as usize,frame.payload.len()); return Err(StcpError::Protocol); }
+        PacketType::DataChunk | PacketType::DataChunkEnd if udp => {
+            // Do not deliver or ACK early data; reliable UDP can retransmit it.
+            crate::carrier::debug_event(9115, ctx, frame.header.packet_type as usize, frame.payload.len());
+        }
+        _ => { crate::carrier::debug_event(9113,ctx,frame.header.packet_type as usize,frame.payload.len()); return Err(StcpError::Protocol); }
     }}
     if let Some(key)=received_key {
+        {
+            let mut inner = ctx.inner.lock();
+            if inner.state != SocketState::Handshake {
+                return Err(StcpError::InvalidState);
+            }
+            inner.handshake_phase = crate::state::HandshakePhase::KeyDerivation;
+        }
         /*
          * Do not hold ctx.inner's busy-spin lock across X25519/KDF.
          *
@@ -850,6 +888,8 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
                 return Err(StcpError::Protocol);
             }
             inner.crypto = crypto;
+            inner.handshake_peer_key = Some(key);
+            inner.handshake_phase = crate::state::HandshakePhase::DoneExchange;
         }
 
         let done=encode_frame(PacketType::HandshakeDone,connection_id(ctx),&[])?;
@@ -876,7 +916,8 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
          * frame or left unprocessed until both userspace peers timed out.
          */
         if inner.crypto.ready() && inner.peer_handshake_done {
-            if inner.state != SocketState::Ready {
+            if inner.state == SocketState::Handshake {
+                inner.handshake_phase = crate::state::HandshakePhase::Ready;
                 inner.state = SocketState::Ready;
                 crate::carrier::debug_event(252, ctx, 1, 0);
             }
@@ -2034,22 +2075,38 @@ pub fn reliability_snapshot(
     )
 }
 
-fn observe_partial_frame(ctx: &StcpContext, partial: bool) {
-    let mut inner = ctx.inner.lock();
-    if !partial || inner.rx_paused { inner.rx_partial_started_ms = None; }
-    else if inner.rx_partial_started_ms.is_none() { inner.rx_partial_started_ms = Some(crate::rx_policy::now_ms()); }
+fn clear_partial_frame(ctx: &StcpContext) {
+    ctx.inner.lock().rx_partial.clear();
 }
 
-pub(crate) fn note_rx_allocation_stall(ctx: &StcpContext) { observe_partial_frame(ctx, true); }
+fn observe_partial_frame(ctx: &StcpContext, bytes: usize) {
+    let mut inner = ctx.inner.lock();
+    if inner.rx_paused { inner.rx_partial.clear(); }
+    else { inner.rx_partial.observe(crate::rx_policy::now_ms(), bytes); }
+}
+
+pub(crate) fn note_rx_allocation_stall(ctx: &StcpContext) {
+    let mut inner = ctx.inner.lock();
+    if !inner.rx_paused { inner.rx_partial.allocation_stall(crate::rx_policy::now_ms()); }
+}
 
 fn check_rx_deadline(ctx: &StcpContext) -> Result<(), StcpError> {
     let expired = {
-        let inner = ctx.inner.lock();
-        !inner.rx_paused && inner.rx_partial_started_ms.map(|start|
-            crate::rx_policy::now_ms().saturating_sub(start) >= crate::rx_policy::PARTIAL_FRAME_TIMEOUT_MS
-        ).unwrap_or(false)
+        let mut inner = ctx.inner.lock();
+        if inner.rx_paused || !inner.rx_partial.active() { return Ok(()); }
+        let now = crate::rx_policy::now_ms();
+        // Observe queued bytes before testing the deadline. The existing
+        // inner -> wire lock order is also used by carrier CID adoption.
+        let bytes = inner.connection.as_ref().map(|e|
+            incoming_queue(&e.shared, e.side).lock().len()).unwrap_or(0);
+        inner.rx_partial.refresh(now, bytes);
+        inner.rx_partial.expired(now, ctx.proto == 253)
     };
-    if expired { crate::carrier::debug_event(9112, ctx, 0, 0); fail_rx_error(ctx, -110); return Err(StcpError::Kernel(-110)); }
+    if let Some((reason, age_ms)) = expired {
+        crate::carrier::debug_event(9112, ctx, reason, age_ms);
+        fail_rx_error(ctx, -110);
+        return Err(StcpError::Kernel(-110));
+    }
     Ok(())
 }
 
@@ -2063,7 +2120,7 @@ fn pause_for_tcp_frame(ctx: &StcpContext, header: &Header) -> bool {
         frame_payload_len(ctx).min(RX_FRAME_DATA_LIMIT)
     } else { header.payload_len };
     if inner.rx_message_ready && retained != 0 && needed > inner.rx_app_data.owned_capacity_room(RX_APP_BUDGET, RX_CHUNK_LIMIT) {
-        inner.rx_paused = true; inner.rx_partial_started_ms = None; return true;
+        inner.rx_paused = true; inner.rx_partial.clear(); return true;
     }
     false
 }
@@ -2085,7 +2142,7 @@ pub(crate) fn rx_allowance(ctx: &StcpContext, maximum: usize) -> Result<usize, S
     inner.rx_paused = false;
     let high = RX_APP_BUDGET.saturating_sub(frame_payload_len(ctx).min(RX_FRAME_DATA_LIMIT) + 64);
     if inner.rx_message_ready && (used > high || inner.rx_app_data.owned_capacity_room(RX_APP_BUDGET, RX_CHUNK_LIMIT) == 0) {
-        inner.rx_paused = true; inner.rx_partial_started_ms = None; return Ok(0);
+        inner.rx_paused = true; inner.rx_partial.clear(); return Ok(0);
     }
     let endpoint = inner.connection.as_ref().map(|e| (e.shared.clone(), e.side));
     drop(inner);
@@ -2100,6 +2157,9 @@ fn fail_rx_error(ctx: &StcpContext, error: i32) {
     let mut first_error = false;
     let (owner, endpoint, detached_keys) = {
         let mut inner = ctx.inner.lock();
+        if inner.state == SocketState::Handshake {
+            inner.handshake_phase = crate::state::HandshakePhase::Failed;
+        }
         inner.state = SocketState::Error;
         let detached_keys = inner.crypto.detach_prepared();
         // Stop using this connection's secrets immediately. Any detached
@@ -2111,7 +2171,7 @@ fn fail_rx_error(ctx: &StcpContext, error: i32) {
         inner.out_of_order_frames.clear();
         if inner.rx_terminal_errno == 0 { inner.rx_terminal_errno = error; first_error = true; }
         inner.rx_paused = false;
-        inner.rx_partial_started_ms = None;
+        inner.rx_partial.clear();
         inner.rx_app_data.clear();
         inner.rx_message_ready = false;
         // Make the existing wait predicate observe this terminal state.

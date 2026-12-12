@@ -315,6 +315,54 @@ pub struct ContextInner {
     pub peer_compression_capable: bool,
 }
 
+// All active-session handshake phase transitions run under ctx.inner.
+// Peer Done can precede key derivation; it is an independent input.
+impl ContextInner {
+    pub(crate) fn handshake_started(&mut self) {
+        if self.state == SocketState::Handshake &&
+            self.handshake_phase == HandshakePhase::Initialized {
+            self.handshake_phase = HandshakePhase::KeyExchange;
+        }
+    }
+
+    pub(crate) fn handshake_begin_derivation(&mut self) -> bool {
+        if self.state != SocketState::Handshake { return false; }
+        self.handshake_phase = HandshakePhase::KeyDerivation;
+        true
+    }
+
+    pub(crate) fn handshake_install_crypto(&mut self, crypto: CryptoContext) -> bool {
+        if self.state != SocketState::Handshake || self.crypto.ready() ||
+            self.crypto.public_key() != crypto.public_key() {
+            return false;
+        }
+        self.crypto = crypto;
+        self.handshake_phase = HandshakePhase::DoneExchange;
+        true
+    }
+
+    pub(crate) fn handshake_note_peer_done(&mut self) {
+        self.peer_handshake_done = true;
+    }
+
+    pub(crate) fn handshake_try_ready(&mut self) -> bool {
+        if self.state != SocketState::Handshake ||
+            !self.crypto.ready() || !self.peer_handshake_done {
+            return false;
+        }
+        self.handshake_phase = HandshakePhase::Ready;
+        self.state = SocketState::Ready;
+        true
+    }
+
+    pub(crate) fn handshake_fail(&mut self) {
+        if self.state == SocketState::Handshake {
+            self.handshake_phase = HandshakePhase::Failed;
+        }
+        self.state = SocketState::Error;
+    }
+}
+
 pub struct StcpContext {
     pub proto: u8,
     pub parser_busy: AtomicBool,

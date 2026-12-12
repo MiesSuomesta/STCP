@@ -617,10 +617,7 @@ pub fn start_handshake(ctx: &StcpContext) -> Result<(), StcpError> {
 
     {
         let mut inner = ctx.inner.lock();
-        if inner.state == SocketState::Handshake &&
-            inner.handshake_phase == crate::state::HandshakePhase::Initialized {
-            inner.handshake_phase = crate::state::HandshakePhase::KeyExchange;
-        }
+        inner.handshake_started();
     }
     let result = send_public_key(ctx);
     crate::carrier::debug_event(309, ctx, result.is_ok() as usize, 0);
@@ -853,10 +850,9 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
     if let Some(key)=received_key {
         {
             let mut inner = ctx.inner.lock();
-            if inner.state != SocketState::Handshake {
+            if !inner.handshake_begin_derivation() {
                 return Err(StcpError::InvalidState);
             }
-            inner.handshake_phase = crate::state::HandshakePhase::KeyDerivation;
         }
         /*
          * Do not hold ctx.inner's busy-spin lock across X25519/KDF.
@@ -883,13 +879,10 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
             let mut inner = ctx.inner.lock();
             // Crypto was derived outside the spinlock. Never publish keys to
             // a socket that closed, failed, or already installed its keys.
-            if inner.state != SocketState::Handshake || inner.crypto.ready()
-                || inner.crypto.public_key() != crypto.public_key() {
+            if !inner.handshake_install_crypto(crypto) {
                 return Err(StcpError::Protocol);
             }
-            inner.crypto = crypto;
             inner.handshake_peer_key = Some(key);
-            inner.handshake_phase = crate::state::HandshakePhase::DoneExchange;
         }
 
         let done=encode_frame(PacketType::HandshakeDone,connection_id(ctx),&[])?;
@@ -899,7 +892,7 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
         let mut inner = ctx.inner.lock();
 
         if received_done {
-            inner.peer_handshake_done = true;
+            inner.handshake_note_peer_done();
             crate::carrier::debug_event(251, ctx, 1, 0);
         }
 
@@ -916,9 +909,7 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
          * frame or left unprocessed until both userspace peers timed out.
          */
         if inner.crypto.ready() && inner.peer_handshake_done {
-            if inner.state == SocketState::Handshake {
-                inner.handshake_phase = crate::state::HandshakePhase::Ready;
-                inner.state = SocketState::Ready;
+            if inner.handshake_try_ready() {
                 crate::carrier::debug_event(252, ctx, 1, 0);
             }
         } else {
@@ -2157,10 +2148,7 @@ fn fail_rx_error(ctx: &StcpContext, error: i32) {
     let mut first_error = false;
     let (owner, endpoint, detached_keys) = {
         let mut inner = ctx.inner.lock();
-        if inner.state == SocketState::Handshake {
-            inner.handshake_phase = crate::state::HandshakePhase::Failed;
-        }
-        inner.state = SocketState::Error;
+        inner.handshake_fail();
         let detached_keys = inner.crypto.detach_prepared();
         // Stop using this connection's secrets immediately. Any detached
         // crypto snapshots remain a separate ownership concern for audit.

@@ -96,46 +96,15 @@ The fact that a component is compiled for Zephyr, another RTOS, or
 bare-metal hardware does not remove any open-source rights already
 granted for that code.
 
-## 3. STCP Free License — Non-commercial use
+## 3. STCP Non-commercial use
 
-License fee: EUR 0.00.
-
-This section is a license only for Proprietary STCP Materials. It is not
-a mandatory license for GPL-covered code or other open-source components.
-
-Upon receipt of a valid STCP Free License from Paxsudos IT, the named
-Licensee receives a non-exclusive, non-transferable, non-sublicensable
-right to use, study, modify and compile the supplied Proprietary STCP
-Materials for the following purposes:
+STCP is free to use in non-commercial projects:
 
 - Personal projects, experimentation and learning.
 - Academic research and education of a non-commercial nature.
 - Non-commercial development and testing.
 - Internal, non-production evaluation to decide whether to purchase
   a Commercial License, including evaluation by a business.
-
-The Free License does not authorize:
-
-- Commercial product development, commercial service delivery or other
-  use in commercial business operations, except the limited evaluation
-  expressly permitted above.
-- Production deployment of the Proprietary STCP Materials.
-- Distribution of the Proprietary STCP Materials or their modifications
-  to third parties without separate permission.
-- Sale, transfer or sublicensing of the proprietary license.
-- Defeating license validation solely for the purpose of obtaining
-  unauthorized access to proprietary functionality or services.
-
-No developer-seat fees or per-device royalties apply to permitted Free
-License use. A Free License does not grant Commercial License rights.
-
-A valid Free License is required before using the Proprietary STCP
-Materials under this section; the license is provided free of charge.
-Use of the GPL-covered implementation does not require this license.
-
-Paxsudos IT may provide updates and documentation at its discretion.
-No guaranteed technical support, maintenance or service level is included
-unless separately agreed.
 
 ## 4. STCP Commercial License
 

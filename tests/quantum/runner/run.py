@@ -493,6 +493,7 @@ def main() -> int:
                         default=pathlib.Path("stcp-local-report.json"))
     parser.add_argument("--memory-interval", type=float, default=1.0)
     parser.add_argument("--memory-settle", type=float, default=5.0)
+    parser.add_argument("--transport", choices=("all", "tcp", "udp"), default="all")
     args = parser.parse_args()
     if not math.isfinite(args.memory_interval) or args.memory_interval <= 0 or not math.isfinite(args.memory_settle) or args.memory_settle < 0:
         parser.error("memory interval must be positive and settle non-negative (finite)")
@@ -527,13 +528,16 @@ def main() -> int:
 
     suite_memory = MemoryMonitor(args.memory_interval, lambda: {"runner": os.getpid()})
     suite_memory.start()
-    results = [
-        run_one(binary, "tcp", args.host, args.port,
-                args.tcp_bytes, args.rounds, args.threads, args.timeout, args.startup_timeout, 0, args.memory_interval, args.memory_settle),
-        run_one(binary, "udp", args.host, args.port + 1,
-                args.udp_bytes, args.rounds, args.threads, args.timeout, args.startup_timeout,
-                args.udp_gap_us),
-    ]
+    results = []
+    for mode in ("tcp", "udp"):
+        if args.transport not in ("all", mode):
+            continue
+        results.append(run_one(binary, mode, args.host,
+            args.port + (mode == "udp"),
+            args.tcp_bytes if mode == "tcp" else args.udp_bytes,
+            args.rounds, args.threads, args.timeout, args.startup_timeout,
+            args.udp_gap_us if mode == "udp" else 0,
+            args.memory_interval, args.memory_settle))
     suite_memory_report = suite_memory.finish()
     results = [enrich_result(item, args.tcp_bytes if item["name"] == "tcp" else args.udp_bytes, args.rounds, args.threads) for item in results]
     suite_elapsed = time.monotonic() - suite_started
@@ -562,7 +566,13 @@ def main() -> int:
         "result": overall,
     }
     args.json.parent.mkdir(parents=True, exist_ok=True)
-    args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    tmp = args.json.with_name(args.json.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, args.json)
 
     print_memory("SUITE", suite_memory_report)
     print_summary(results, suite_elapsed, overall, args.json)

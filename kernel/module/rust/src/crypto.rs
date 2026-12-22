@@ -73,7 +73,12 @@ impl PreparedDataKeys {
    unsafe { stcp_prepared_gcm_destroy(tx_handle); }
    return Err(StcpError::NoMem);
   }
-  Ok(Arc::new(Self { tx: tx_handle, rx: rx_handle }))
+  // Arc allocation is fallible. On failure, Drop releases
+  // both owned C handles before returning NoMem.
+  Arc::try_new(Self {
+   tx: tx_handle,
+   rx: rx_handle,
+  }).map_err(|_| StcpError::NoMem)
  }
  pub(crate) fn encrypt_into(&self,nonce:u64,aad:&[u8],plain:&[u8],out:&mut[u8])->Result<usize,StcpError>{
   let required=plain.len().checked_add(AES_GCM_TAG_LEN).ok_or(StcpError::NoMem)?;
@@ -95,9 +100,13 @@ impl Drop for PreparedDataKeys {
   unsafe { stcp_prepared_gcm_destroy(self.tx); stcp_prepared_gcm_destroy(self.rx); }
  }
 }
-#[derive(Clone)] pub struct CryptoContext{secret_key:[u8;32],public_key:[u8;32],tx_key:Option<[u8;32]>,rx_key:Option<[u8;32]>,tx_control_key:Option<[u8;32]>,rx_control_key:Option<[u8;32]>,prepared_data:Option<Arc<PreparedDataKeys>>}
+// Secret-bearing context: intentionally not Clone or Copy.
+pub struct CryptoContext{secret_key:[u8;32],secret_key_live:bool,public_key:[u8;32],tx_key:Option<[u8;32]>,rx_key:Option<[u8;32]>,tx_control_key:Option<[u8;32]>,rx_control_key:Option<[u8;32]>,prepared_data:Option<Arc<PreparedDataKeys>>}
 impl CryptoContext{
- pub fn new()->Result<Self,StcpError>{let mut secret=[0;32];let mut pub32=[0;32];let r=unsafe{stcp_kernel_x25519_keypair(secret.as_mut_ptr(),pub32.as_mut_ptr())};if r!=0{wipe_secret(&mut secret);pub32.fill(0);return Err(StcpError::Crypto);}let public=pub32;Ok(Self{secret_key:secret,public_key:public,tx_key:None,rx_key:None,tx_control_key:None,rx_control_key:None,prepared_data:None})}
+ pub fn new()->Result<Self,StcpError>{let mut secret=[0;32];let mut pub32=[0;32];let r=unsafe{stcp_kernel_x25519_keypair(secret.as_mut_ptr(),pub32.as_mut_ptr())};if r!=0{wipe_secret(&mut secret);pub32.fill(0);return Err(StcpError::Crypto);}let public=pub32;let context=Self{secret_key:secret,secret_key_live:true,public_key:public,tx_key:None,rx_key:None,tx_control_key:None,rx_control_key:None,prepared_data:None};
+  wipe_secret(&mut secret);
+  Ok(context)
+ }
  // Call detach_prepared() before invalidate() when holding a spinlock.
  pub(crate) fn detach_prepared(&mut self) -> Option<Arc<PreparedDataKeys>> {
   self.prepared_data.take()
@@ -105,21 +114,78 @@ impl CryptoContext{
  pub(crate) fn data_snapshot(&self) -> Result<Arc<PreparedDataKeys>, StcpError> {
   self.prepared_data.as_ref().cloned().ok_or(StcpError::InvalidState)
  }
+ // Transfer the ephemeral handshake key exactly once.
+ // The caller must hold the socket lock.
+ // Keep the public key for handshake retransmissions.
+ pub(crate) fn take_handshake_crypto(
+  &mut self,
+ ) -> Result<Self, StcpError> {
+  if !self.secret_key_live ||
+     self.tx_key.is_some() ||
+     self.rx_key.is_some() ||
+     self.tx_control_key.is_some() ||
+     self.rx_control_key.is_some() {
+   return Err(StcpError::InvalidState);
+  }
+  if self.prepared_data.is_some() {
+   return Err(StcpError::InvalidState);
+  }
+  let next = Self {
+   secret_key: self.secret_key,
+   secret_key_live: true,
+   public_key: self.public_key,
+   tx_key: None,
+   rx_key: None,
+   tx_control_key: None,
+   rx_control_key: None,
+   prepared_data: None,
+  };
+  wipe_secret(&mut self.secret_key);
+  self.secret_key_live = false;
+  Ok(next)
+ }
+
  pub fn invalidate(&mut self) {
   self.prepared_data.take();
   wipe_secret(&mut self.secret_key);
-  if let Some(mut key)=self.tx_key.take(){wipe_secret(&mut key);}
-  if let Some(mut key)=self.rx_key.take(){wipe_secret(&mut key);}
-  if let Some(mut key)=self.tx_control_key.take(){wipe_secret(&mut key);}
-  if let Some(mut key)=self.rx_control_key.take(){wipe_secret(&mut key);}
+  self.secret_key_live = false;
+  if let Some(key) = self.tx_key.as_mut() {
+   wipe_secret(key);
+  }
+  self.tx_key = None;
+  if let Some(key) = self.rx_key.as_mut() {
+   wipe_secret(key);
+  }
+  self.rx_key = None;
+  if let Some(key) = self.tx_control_key.as_mut() {
+   wipe_secret(key);
+  }
+  self.tx_control_key = None;
+  if let Some(key) = self.rx_control_key.as_mut() {
+   wipe_secret(key);
+  }
+  self.rx_control_key = None;
  }
  pub const fn public_key(&self)->[u8;32]{self.public_key}
  pub fn derive_session_keys(&mut self,peer:&[u8;32],role:Role)->Result<(),StcpError>{
-  if self.tx_key.is_some() || self.rx_key.is_some() || self.tx_control_key.is_some() || self.rx_control_key.is_some() { return Err(StcpError::InvalidState); }
+  if !self.secret_key_live {
+   return Err(StcpError::InvalidState);
+  }
+
+  if self.tx_key.is_some() ||
+     self.rx_key.is_some() ||
+     self.tx_control_key.is_some() ||
+     self.rx_control_key.is_some() ||
+     self.prepared_data.is_some() {
+   return Err(StcpError::InvalidState);
+  }
   crypto_diag_stage_set(30);
   let mut shared=[0u8;32];
   crypto_diag_stage_set(40);
   let r=unsafe{stcp_kernel_x25519_shared(shared.as_mut_ptr(),self.secret_key.as_ptr(),peer.as_ptr())};
+  wipe_secret(&mut self.secret_key);
+  self.secret_key_live = false;
+
   crypto_diag_stage_set(90);
   if r!=0{wipe_secret(&mut shared);return Err(StcpError::Crypto);}
 
@@ -149,28 +215,51 @@ impl CryptoContext{
   remote.fill(0);
 
   if r!=0{
-   c2s.fill(0);
-   s2c.fill(0);
+   wipe_secret(&mut c2s);
+   wipe_secret(&mut s2c);
    return Err(StcpError::Crypto);
   }
   if c2s==s2c{
-   c2s.fill(0);
-   s2c.fill(0);
+   wipe_secret(&mut c2s);
+   wipe_secret(&mut s2c);
    return Err(StcpError::Crypto);
   }
 
-  match role{
-   Role::Client=>{self.tx_key=Some(c2s);self.rx_key=Some(s2c)},
-   Role::Server=>{self.tx_key=Some(s2c);self.rx_key=Some(c2s)},
+  // Prepare both directional resources before publishing any keys.
+  // A preparation failure must leave the context without session keys.
+  let prepared_result = match role {
+   Role::Client => PreparedDataKeys::new(&c2s, &s2c),
+   Role::Server => PreparedDataKeys::new(&s2c, &c2s),
+  };
+
+  let prepared = match prepared_result {
+   Ok(prepared) => prepared,
+   Err(error) => {
+    wipe_secret(&mut c2s);
+    wipe_secret(&mut s2c);
+    return Err(error);
+   }
+  };
+
+  // All fallible preparation has completed.
+  match role {
+   Role::Client => {
+    self.tx_key = Some(c2s);
+    self.rx_key = Some(s2c);
+   }
+   Role::Server => {
+    self.tx_key = Some(s2c);
+    self.rx_key = Some(c2s);
+   }
   }
+
+  wipe_secret(&mut c2s);
+  wipe_secret(&mut s2c);
+
   self.tx_control_key = self.tx_key.as_ref().map(crate::kdf::derive_control_key);
   self.rx_control_key = self.rx_key.as_ref().map(crate::kdf::derive_control_key);
-  // Key preparation runs outside the socket spinlock during handshake.
-  // No per-DATA-frame allocation or AES key expansion remains.
-  self.prepared_data = Some(PreparedDataKeys::new(
-   self.tx_key.as_ref().ok_or(StcpError::Crypto)?,
-   self.rx_key.as_ref().ok_or(StcpError::Crypto)?,
-  )?);
+
+  self.prepared_data = Some(prepared);
   crypto_diag_stage_set(100);
   Ok(())
  }
@@ -191,7 +280,14 @@ impl CryptoContext{
   unsafe { stcp_kernel_aes256_gcm_decrypt(key.as_ptr(), nonce,
       aad.as_ptr(), aad.len(), tag.as_ptr(), tag.len(), empty.as_mut_ptr(), 0) == 0 }
  }
- pub const fn ready(&self)->bool{self.tx_key.is_some()&&self.rx_key.is_some()}
+ pub const fn ready(&self) -> bool {
+  !self.secret_key_live &&
+  self.tx_key.is_some() &&
+  self.rx_key.is_some() &&
+  self.tx_control_key.is_some() &&
+  self.rx_control_key.is_some() &&
+  self.prepared_data.is_some()
+ }
  pub fn encrypt_into(&self,nonce:u64,aad:&[u8],plain:&[u8],out:&mut[u8])->Result<usize,StcpError>{
   let required=plain.len().checked_add(AES_GCM_TAG_LEN).ok_or(StcpError::NoMem)?;
   if out.len()<required{return Err(StcpError::NoMem);}

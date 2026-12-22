@@ -3,16 +3,9 @@
 
 #include <linux/gfp.h>
 #include <linux/printk.h>
-#include <linux/random.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/types.h>
-
-void stcp_kernel_random_bytes(void *buffer, size_t len)
-{
-	if (buffer && len)
-		get_random_bytes(buffer, len);
-}
 
 void stcp_kernel_wake_accept(void *owner)
 {

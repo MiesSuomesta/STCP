@@ -35,7 +35,7 @@ from typing import Deque, Iterable, Optional
 
 AF_STCP = 45
 STCP_PROTOCOL_TCP = 253
-STCP_PROTOCOL_UDP = 254
+STCP_PROTOCOL_UDP = 253
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 7777
 
@@ -158,10 +158,9 @@ class NativeStcpSocket:
         timeout: float,
         udp: bool = False,
     ) -> "NativeStcpSocket":
-        # AF_STCP exposes a BSD stream API for both carriers. Protocol 253
-        # selects the TCP carrier and protocol 254 selects the UDP carrier.
+        # Public protocol 253; socket type selects the carrier.
         protocol = STCP_PROTOCOL_UDP if udp else STCP_PROTOCOL_TCP
-        fd = libc.socket(AF_STCP, socket.SOCK_STREAM, protocol)
+        fd = libc.socket(AF_STCP, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM, protocol)
         if fd < 0:
             transport = "UDP" if udp else "TCP"
             error = ctypes.get_errno()
@@ -1000,7 +999,7 @@ def parse_args() -> argparse.Namespace:
         "--udp",
         action="store_true",
         help=(
-            "use STCP protocol 254 (UDP carrier); default is protocol 253 "
+            "use SOCK_DGRAM (UDP carrier); default is SOCK_STREAM, protocol 253 "
             "(TCP carrier)"
         ),
     )

@@ -166,7 +166,7 @@ pub fn connect(
     };
 
     let child_ctx = StcpContext::connected_child(
-        ctx.proto,
+        ctx.transport,
         target,
         client_local,
         shared.clone(),

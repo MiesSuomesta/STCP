@@ -18,7 +18,7 @@ debug = true
 strip = false
 
 [dependencies]
-ed25519-compact = { version = "2.3.1", default-features = false }
+ed25519-compact = { path = "vendor/ed25519-compact", version = "=2.4.2", default-features = false, features = ["self-verify"] }
 
 [features]
 stcp_hb_test = []

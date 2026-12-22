@@ -113,7 +113,9 @@ static int make_addr(const struct config *cfg, struct sockaddr_in *addr)
 
 static int create_socket(const struct config *cfg)
 {
-    return socket(AF_STCP, SOCK_STREAM, cfg->protocol);
+    /* Preserve CLI carrier selectors 253/254, not public protocol IDs. */
+    if (cfg->protocol != DEFAULT_TCP_PROTO && cfg->protocol != DEFAULT_UDP_PROTO) { errno = EPROTONOSUPPORT; return -1; }
+    return socket(AF_STCP, cfg->protocol == DEFAULT_UDP_PROTO ? SOCK_DGRAM : SOCK_STREAM, 253);
 }
 
 static int send_all(int fd, const uint8_t *buffer, size_t length)
@@ -621,7 +623,7 @@ static void usage(const char *program)
         "options:\n"
         "  --host ADDR       default 127.0.0.1\n"
         "  --port PORT       default 7777\n"
-        "  --protocol ID     STCP carrier protocol id\n"
+        "  --protocol ID     STCP carrier selector (253 TCP, 254 UDP)\n"
         "  --clients N       default 8\n"
         "  --duration SEC    steady duration, default 30\n"
         "  --iterations N    churn iterations/client, default 1000\n"

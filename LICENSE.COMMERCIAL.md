@@ -13,7 +13,7 @@ identified in an accepted commercial order or separately signed license
 agreement ("Licensee").
 
 This Agreement governs only Proprietary STCP Materials identified in the
-accepted order: software, SDKs, source code, binaries, tools and
+accepted order: software, STCP Core, source code, binaries, tools and
 documentation for which Paxsudos IT holds the necessary licensing rights
 and which are expressly provided under this Commercial License.
 
@@ -85,7 +85,7 @@ order. The grant may include one or more of the following license types.
 
 ### 3.1 Developer License
 
-Each developer accessing the covered proprietary STCP SDK or source code
+Each developer accessing the covered proprietary STCP Core or source code
 must be assigned an authorized developer seat.
 
 The Developer License permits development, testing, modification,
@@ -117,7 +117,7 @@ users. End-user usage rights shall be limited to the agreed product's
 operation, except where applicable open-source licenses grant broader
 rights.
 
-Distribution of proprietary SDK source code, standalone development
+Distribution of proprietary STCP Core source code, standalone development
 tools, source-level sublicenses or other proprietary materials is not
 authorized unless expressly agreed.
 
@@ -164,7 +164,7 @@ permitted by mandatory law, the Licensee may not:
 
 - Sell, transfer, sublicense or distribute proprietary STCP materials
   beyond the agreed scope.
-- Make the non-public proprietary SDK or source code available to
+- Make the non-public proprietary STCP Core or source code available to
   unauthorized third parties.
 - Use proprietary materials outside the agreed developer, pilot,
   deployment or distribution scope.
@@ -652,4 +652,3 @@ proprietary programs.  If your program is a subroutine library, you may
 consider it more useful to permit linking proprietary applications with the
 library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.
-pomo@devaus:/srv/stcp/unified/STCP$ 

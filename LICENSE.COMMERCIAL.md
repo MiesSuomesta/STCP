@@ -1,6 +1,6 @@
 # Secure TCP Protocol (STCP) — Commercial License Agreement
 
-Version 1.3 — 2026-12-21
+Version 1.5 — 2026-12-22
 Copyright © 2021–2026 Lauri Jakku / Paxsudos IT
 Website: https://paxsudos.fi
 Licensing: licensing@paxsudos.fi
@@ -28,7 +28,16 @@ Nothing in this Agreement replaces, terminates or restricts a license
 already granted under the GNU GPL or another open-source license.
 Section 2 prevails over any conflicting proprietary license condition.
 
-## 2. Linux kernel implementation and open-source rights
+## 2. STCP Core dual licensing, Linux implementation and open-source rights
+
+Paxsudos IT-owned STCP Core Rust source code and associated Core
+implementation code for which Paxsudos IT holds the necessary rights are
+available under GPL-2.0-only, with this Commercial License available as
+an alternative (LicenseRef-STCP-Commercial) where expressly agreed.
+Commercial and non-commercial use under GPLv2 does not require acceptance
+of this Agreement or payment of any proprietary license fee. The terms
+below govern only the separately accepted commercial licensing path.
+Third-party licenses and GPL obligations for combined works remain intact.
 
 The Paxsudos IT-authored STCP Linux kernel implementation, including the
 STCP kernel module (stcp.ko), corresponding C and Rust source code and

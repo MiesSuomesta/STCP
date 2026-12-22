@@ -1,6 +1,6 @@
 # Secure TCP Protocol (STCP) — Commercial License Agreement
 
-Version 1.3 — 2026-12-21
+Version 1.5 — 2026-12-22
 Copyright © 2021–2026 Lauri Jakku / Paxsudos IT
 Website: https://paxsudos.fi
 Licensing: licensing@paxsudos.fi
@@ -13,7 +13,7 @@ identified in an accepted commercial order or separately signed license
 agreement ("Licensee").
 
 This Agreement governs only Proprietary STCP Materials identified in the
-accepted order: software, SDKs, source code, binaries, tools and
+accepted order: software, STCP Core, source code, binaries, tools and
 documentation for which Paxsudos IT holds the necessary licensing rights
 and which are expressly provided under this Commercial License.
 
@@ -28,7 +28,16 @@ Nothing in this Agreement replaces, terminates or restricts a license
 already granted under the GNU GPL or another open-source license.
 Section 2 prevails over any conflicting proprietary license condition.
 
-## 2. Linux kernel implementation and open-source rights
+## 2. STCP Core dual licensing, Linux implementation and open-source rights
+
+Paxsudos IT-owned STCP Core Rust source code and associated Core
+implementation code for which Paxsudos IT holds the necessary rights are
+available under GPL-2.0-only, with this Commercial License available as
+an alternative (LicenseRef-STCP-Commercial) where expressly agreed.
+Commercial and non-commercial use under GPLv2 does not require acceptance
+of this Agreement or payment of any proprietary license fee. The terms
+below govern only the separately accepted commercial licensing path.
+Third-party licenses and GPL obligations for combined works remain intact.
 
 The Paxsudos IT-authored STCP Linux kernel implementation, including the
 STCP kernel module (stcp.ko), corresponding C and Rust source code and
@@ -85,7 +94,7 @@ order. The grant may include one or more of the following license types.
 
 ### 3.1 Developer License
 
-Each developer accessing the covered proprietary STCP SDK or source code
+Each developer accessing the covered proprietary STCP Core or source code
 must be assigned an authorized developer seat.
 
 The Developer License permits development, testing, modification,
@@ -117,7 +126,7 @@ users. End-user usage rights shall be limited to the agreed product's
 operation, except where applicable open-source licenses grant broader
 rights.
 
-Distribution of proprietary SDK source code, standalone development
+Distribution of proprietary STCP Core source code, standalone development
 tools, source-level sublicenses or other proprietary materials is not
 authorized unless expressly agreed.
 
@@ -164,7 +173,7 @@ permitted by mandatory law, the Licensee may not:
 
 - Sell, transfer, sublicense or distribute proprietary STCP materials
   beyond the agreed scope.
-- Make the non-public proprietary SDK or source code available to
+- Make the non-public proprietary STCP Core or source code available to
   unauthorized third parties.
 - Use proprietary materials outside the agreed developer, pilot,
   deployment or distribution scope.

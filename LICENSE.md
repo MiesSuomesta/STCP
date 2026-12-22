@@ -1,6 +1,6 @@
 # Secure TCP Protocol (STCP) — License Agreement
 
-Version 1.3 — 2026-12-21
+Version 1.5 — 2026-12-22
 Copyright © 2021–2026 Lauri Jakku / Paxsudos IT
 Website: https://paxsudos.fi
 Licensing: licensing@paxsudos.fi
@@ -13,15 +13,15 @@ third-party components, and separately licensed proprietary STCP materials.
 It does not replace any existing open-source license or restrict rights
 already granted under such a license.
 
-"Proprietary STCP Materials" means only software, source code, SDKs,
+"Proprietary STCP Materials" means only software, source code, STCP Core components,
 documentation and tools for which Paxsudos IT holds the necessary licensing
-rights, expressly supplied under the STCP Free or Commercial License and
+rights, expressly supplied under the STCP Commercial License and
 not governed by an applicable open-source license when used under that
 license.
 
 The open-source and proprietary licensing paths are separate. A usage
 restriction, payment requirement or license-validation requirement in the
-Free or Commercial License applies only to the Proprietary STCP Materials
+Commercial License applies only to the Proprietary STCP Materials
 and never overrides applicable open-source rights.
 
 In case of conflict, the applicable third-party or open-source license
@@ -45,7 +45,7 @@ distributed under the terms required by the GPL.
 
 You may run, study, copy, modify and distribute the GPL-covered STCP
 implementation, including for commercial purposes, subject to GPLv2.
-No STCP Free License, paid Developer License, deployment license,
+No paid Developer License, deployment license,
 per-device royalty, license key, registration or online activation is
 required to exercise these GPL rights.
 
@@ -78,7 +78,7 @@ interaction. The Linux kernel's syscall exception applies to the material
 that actually carries that exception; it does not automatically exempt
 kernel modules or other derivative works.
 
-Independent STCP SDK components and user-space tools may be licensed
+Independent STCP Core components and user-space tools may be licensed
 separately where Paxsudos IT owns or controls the requisite rights and
 their dependency licenses permit that licensing. A component that is
 actually GPL-covered remains available under its applicable GPL terms.
@@ -96,53 +96,37 @@ The fact that a component is compiled for Zephyr, another RTOS, or
 bare-metal hardware does not remove any open-source rights already
 granted for that code.
 
-## 3. STCP Free License — Non-commercial use
+## 3. STCP Core — Dual licensing
 
-License fee: EUR 0.00.
+Paxsudos IT grants the GNU General Public License, version 2 only
+(GPL-2.0-only), for its own STCP Core Rust source code and associated
+Paxsudos IT-owned Core implementation code, to the extent it holds the
+necessary rights. This grant applies across supported platforms and
+permits commercial and non-commercial use, modification and distribution
+subject to GPLv2, without a proprietary license fee.
 
-This section is a license only for Proprietary STCP Materials. It is not
-a mandatory license for GPL-covered code or other open-source components.
+As an alternative, eligible Paxsudos IT-owned STCP Core code may be
+licensed under a separately accepted STCP Commercial License Agreement
+(LicenseRef-STCP-Commercial). Recipients may choose either licensing
+path for code offered under both. The commercial alternative is not
+required for any activity permitted by GPLv2.
 
-Upon receipt of a valid STCP Free License from Paxsudos IT, the named
-Licensee receives a non-exclusive, non-transferable, non-sublicensable
-right to use, study, modify and compile the supplied Proprietary STCP
-Materials for the following purposes:
+Third-party code retains its original licenses. The commercial alternative
+cannot waive GPL obligations for third-party GPL-only code or combined
+works subject to GPLv2. Platform and dependency license compatibility
+must be established independently, including for Zephyr builds.
 
-- Personal projects, experimentation and learning.
-- Academic research and education of a non-commercial nature.
-- Non-commercial development and testing.
-- Internal, non-production evaluation to decide whether to purchase
-  a Commercial License, including evaluation by a business.
-
-The Free License does not authorize:
-
-- Commercial product development, commercial service delivery or other
-  use in commercial business operations, except the limited evaluation
-  expressly permitted above.
-- Production deployment of the Proprietary STCP Materials.
-- Distribution of the Proprietary STCP Materials or their modifications
-  to third parties without separate permission.
-- Sale, transfer or sublicensing of the proprietary license.
-- Defeating license validation solely for the purpose of obtaining
-  unauthorized access to proprietary functionality or services.
-
-No developer-seat fees or per-device royalties apply to permitted Free
-License use. A Free License does not grant Commercial License rights.
-
-A valid Free License is required before using the Proprietary STCP
-Materials under this section; the license is provided free of charge.
-Use of the GPL-covered implementation does not require this license.
-
-Paxsudos IT may provide updates and documentation at its discretion.
-No guaranteed technical support, maintenance or service level is included
-unless separately agreed.
+Existing open-source and previously granted license rights remain intact.
 
 ## 4. STCP Commercial License
 
-Commercial licensing is available for proprietary STCP SDK components,
-separately licensed implementations, tools, services and documentation.
-It does not impose a fee or additional limitation on the exercise of
-GPL or other open-source rights.
+Commercial licensing is available as an alternative for eligible STCP Core
+code and for separately licensed proprietary implementations, tools and
+documentation. It may permit closed-source integration and distribution
+where the necessary rights exist and the accepted commercial order grants
+those rights. Optional support and integration services may also be sold.
+No commercial license is required to exercise GPL or other open-source
+rights.
 
 ### 4.1 Developer License
 
@@ -168,7 +152,7 @@ A Pilot License authorizes only the scope, duration and deployment limits
 stated in the applicable commercial order. It does not imply a subsequent
 commercial production license.
 
-Commercial use of the GPL-covered Linux implementation alone is already
+Commercial use of GPL-covered STCP Core and the Linux implementation is already
 permitted by GPLv2. It does not require a separate Developer, Pilot or
 Deployment License.
 
@@ -267,7 +251,8 @@ and open-source licenses retain their own terms.
 | License / material | Fee | Permitted use |
 | --- | --- | --- |
 | GPL-covered STCP Linux kernel implementation: Raspberry Pi, x86 and other targets | No proprietary license fee required | All purposes, including commercial use, modification and distribution subject to GPLv2 |
-| STCP Free — Proprietary STCP Materials | EUR 0.00 | Non-commercial, non-production development, testing, learning and limited internal evaluation |
+| STCP Core — GPL-2.0-only | No proprietary license fee required | Commercial and non-commercial use, modification and distribution under GPLv2 |
+| STCP Core — alternative Commercial License | As agreed in the commercial order | Alternative rights expressly granted under the commercial agreement |
 | STCP Commercial Developer — Proprietary STCP Materials | As agreed in the commercial order | Commercial development and integration within licensed seat limits |
 | STCP Commercial Pilot / Deployment — Proprietary STCP Materials | As agreed in the commercial order | Authorized pilot, production, distribution or internal business use |
 | Third-party components | Per their own license | As granted by the applicable component license |

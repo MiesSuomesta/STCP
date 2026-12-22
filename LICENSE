@@ -13,7 +13,7 @@ third-party components, and separately licensed proprietary STCP materials.
 It does not replace any existing open-source license or restrict rights
 already granted under such a license.
 
-"Proprietary STCP Materials" means only software, source code, SDKs,
+"Proprietary STCP Materials" means only software, source code, STCP Core components,
 documentation and tools for which Paxsudos IT holds the necessary licensing
 rights, expressly supplied under the STCP Free or Commercial License and
 not governed by an applicable open-source license when used under that
@@ -78,7 +78,7 @@ interaction. The Linux kernel's syscall exception applies to the material
 that actually carries that exception; it does not automatically exempt
 kernel modules or other derivative works.
 
-Independent STCP SDK components and user-space tools may be licensed
+Independent STCP Core components and user-space tools may be licensed
 separately where Paxsudos IT owns or controls the requisite rights and
 their dependency licenses permit that licensing. A component that is
 actually GPL-covered remains available under its applicable GPL terms.
@@ -108,7 +108,7 @@ STCP is free to use in non-commercial projects:
 
 ## 4. STCP Commercial License
 
-Commercial licensing is available for proprietary STCP SDK components,
+Commercial licensing is available for proprietary STCP Core components,
 separately licensed implementations, tools, services and documentation.
 It does not impose a fee or additional limitation on the exercise of
 GPL or other open-source rights.

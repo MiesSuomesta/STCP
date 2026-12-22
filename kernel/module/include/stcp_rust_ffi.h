@@ -30,7 +30,7 @@ int stcp_rust_init(void);
 void stcp_rust_exit(void);
 
 /* Current Rust ABI: returns errno and writes the context through out_ctx. */
-int stcp_rust_create(u8 proto, void **out_ctx);
+int stcp_rust_create(u8 protocol, int socket_type, void **out_ctx);
 void stcp_rust_release(void *ctx);
 void stcp_rust_quiesce_rx(void *ctx);
 
@@ -65,7 +65,7 @@ int stcp_rust_has_accept(void *ctx);
 
 ssize_t stcp_rust_send(void *ctx, const u8 *data, size_t len, int flags);
 ssize_t stcp_rust_recv(void *ctx, u8 *data, size_t len, int flags);
-void stcp_rust_shutdown(void *ctx, int how);
+int stcp_rust_shutdown(void *ctx, int how);
 int stcp_rust_tick(void *ctx);
 int stcp_rust_get_reliability_stats(void *ctx, struct stcp_reliability_stats *out_stats);
 int stcp_rust_get_compression_stats(void *ctx, struct stcp_compression_stats *out_stats);

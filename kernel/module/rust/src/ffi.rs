@@ -86,7 +86,8 @@ pub extern "C" fn stcp_rust_exit() {}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn stcp_rust_create(
-    proto: u8,
+    protocol: u8,
+    socket_type: c_int,
     out_ctx: *mut *mut c_void,
 ) -> c_int {
     if out_ctx.is_null() {
@@ -97,7 +98,13 @@ pub extern "C" fn stcp_rust_create(
         ptr::write(out_ctx, ptr::null_mut());
     }
 
-    let ctx = match StcpContext::new(proto) {
+    if protocol != 253 { return EINVAL; }
+    let transport = match socket_type {
+        1 => crate::state::Transport::Tcp,
+        2 => crate::state::Transport::Udp,
+        _ => return EINVAL,
+    };
+    let ctx = match StcpContext::new(transport) {
         Ok(ctx) => ctx,
         Err(error) => return error.errno(),
     };
@@ -560,10 +567,8 @@ pub extern "C" fn stcp_rust_get_compression_stats(
 pub extern "C" fn stcp_rust_shutdown(
     raw: *mut c_void,
     how: c_int,
-) {
-    let _ = with_ctx(raw, |ctx| {
-        session::shutdown(ctx, how);
-    });
+) -> c_int {
+    with_ctx_result(raw, |ctx| session::shutdown(ctx, how))
 }
 
 #[unsafe(no_mangle)]

@@ -153,7 +153,3 @@ robot-results/
 /tests/kernel/testing/stcp_udp_test
 /tests/kernel/testing/stcp_hndl_lifecycle_test
 /tests/kernel/testing/stcp_hndl_test
-
-/tests/quantum/**/*.json
-/tests/quantum/datapoints
-/tests/quantum/build

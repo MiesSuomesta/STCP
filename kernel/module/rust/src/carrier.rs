@@ -139,7 +139,29 @@ fn queue_to_context(ctx: &StcpContext, bytes: &[u8]) -> c_int {
     debug_event(310, ctx, bytes.len(), 0);
     let (shared, side, owner) = {
         let inner = ctx.inner.lock();
-        if inner.state == SocketState::Error || inner.state == SocketState::Closed { if inner.rx_terminal_errno == -71 { debug_event(9103, ctx, inner.state as usize, bytes.len()); } return if inner.rx_terminal_errno != 0 { inner.rx_terminal_errno } else { -107 }; }
+        // Normal shutdown marks the context Closed before
+        // the underlying carrier has finished shutting down.
+        // Discard late RX data without manufacturing ENOTCONN.
+        if inner.state == SocketState::Closed &&
+            inner.rx_terminal_errno == 0
+        {
+            return 0;
+        }
+
+        // Preserve genuine terminal errors and diagnostics.
+        if inner.state == SocketState::Error ||
+            inner.state == SocketState::Closed
+        {
+            if inner.rx_terminal_errno == -71 {
+                debug_event(9103, ctx, inner.state as usize, bytes.len());
+            }
+
+            return if inner.rx_terminal_errno != 0 {
+                inner.rx_terminal_errno
+            } else {
+                -107
+            };
+        }
         let Some(endpoint) = &inner.connection else {
             return -107;
         };
@@ -324,7 +346,7 @@ fn create_udp_child(
         port: peer_port,
     };
     let child = crate::state::try_box_context(StcpContext::connected_child(
-        listener.proto,
+        listener.transport,
         local,
         peer,
         shared,
@@ -462,7 +484,7 @@ pub extern "C" fn stcp_rust_carrier_receive_from(
     };
 
     let state = ctx.inner.lock().state;
-    if state != SocketState::Listening || ctx.proto != 254 {
+    if state != SocketState::Listening || ctx.transport != crate::state::Transport::Udp {
         let rc = queue_to_context(ctx, bytes);
         crate::crypto::crypto_diag_stage_set(110);
         if rc == StcpError::NoMem.errno() {

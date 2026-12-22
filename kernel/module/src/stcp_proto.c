@@ -294,7 +294,7 @@ static int stcp_create(
 	ssk->compression_level = stcp_compression_get_default_compression_level();
 
 	ret = stcp_rust_create(
-		carrier_kind == STCP_CARRIER_UDP ? STCP_PROTO_UDP : STCP_PROTO_TCP,
+		IPPROTO_STCP, sock->type,
 		&rust_ctx
 	);
 	if (ret)

@@ -235,6 +235,7 @@ static int stcp_release(struct socket *sock)
 	struct stcp_reliability_stats stats;
 	u64 lifetime_id;
 	int retransmit_callbacks;
+	int shutdown_ret = 0;
 	u8 *tx_buffer;
 	u8 *rx_buffer;
 	size_t tx_buffer_size;
@@ -300,7 +301,10 @@ static int stcp_release(struct socket *sock)
 			pr_debug("stcp-xconnect: REL01 protocol-close-send id=%llu ctx=%px carrier=%px\n",
 				 READ_ONCE(ssk->lifetime_id), READ_ONCE(ssk->rust_ctx),
 				 READ_ONCE(ssk->carrier));
-			stcp_rust_shutdown(READ_ONCE(ssk->rust_ctx), SHUT_RDWR);
+			shutdown_ret = stcp_rust_shutdown(READ_ONCE(ssk->rust_ctx), SHUT_RDWR);
+			if (shutdown_ret < 0)
+				pr_debug("stcp: release protocol-close failed rc=%d; continuing teardown\n",
+					 shutdown_ret);
 		} else {
 			/* The peer has already reset/closed the TCP carrier.  Sending the
 			 * STCP CLOSE frame only re-enters a dead transport during release.
@@ -416,7 +420,8 @@ static int stcp_release(struct socket *sock)
 	no_printk("stcp-debug: release-exit sock=%px old_sk=%px pid=%d comm=%s\n",
 	       sock, sk, current->pid, current->comm);
 
-	return 0;
+	/* Report the protocol shutdown status only after normal teardown. */
+	return shutdown_ret;
 }
 
 static int stcp_bind(
@@ -1264,6 +1269,7 @@ static int stcp_recvmsg(
 static int stcp_shutdown(struct socket *sock, int how)
 {
 	struct stcp_sock *ssk;
+	int ret;
 
 	if (!sock || !sock->sk)
 		return -EINVAL;
@@ -1272,8 +1278,8 @@ static int stcp_shutdown(struct socket *sock, int how)
 	if (!ssk->rust_ctx)
 		return -EINVAL;
 
-	/* Send the protocol Close frame while the carrier is still alive. */
-	stcp_rust_shutdown(ssk->rust_ctx, how);
+	/* Preserve the protocol error, but always complete the local shutdown. */
+	ret = stcp_rust_shutdown(ssk->rust_ctx, how);
 
 	stcp_carrier_shutdown(
 		ssk->carrier,
@@ -1281,7 +1287,7 @@ static int stcp_shutdown(struct socket *sock, int how)
 	);
 	wake_up_interruptible_all(&ssk->recv_wq);
 
-	return 0;
+	return ret;
 }
 
 static __poll_t stcp_poll(

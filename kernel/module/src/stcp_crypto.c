@@ -12,6 +12,7 @@
 #include <crypto/hash.h>
 
 #include <linux/errno.h>
+#include <linux/random.h>
 #include <linux/limits.h>
 #include <linux/err.h>
 #include <linux/slab.h>
@@ -176,7 +177,19 @@ int stcp_kernel_x25519_keypair(
 	if (!private_key || !public_key)
 		return -EINVAL;
 
-	curve25519_generate_secret(private_key);
+	/*
+	 * Fail closed until the kernel CSPRNG is initialized.
+	 * Do not introduce a sleeping RNG wait into callers
+	 * whose execution context may not permit blocking.
+	 */
+	if (!rng_is_initialized()) {
+		memzero_explicit(private_key, STCP_CURVE25519_KEY_LEN);
+		memzero_explicit(public_key, STCP_CURVE25519_KEY_LEN);
+		return -EAGAIN;
+	}
+
+	get_random_bytes(private_key, STCP_CURVE25519_KEY_LEN);
+	curve25519_clamp_secret(private_key);
 
 	if (!curve25519_generate_public(public_key, private_key)) {
 		memzero_explicit(private_key, STCP_CURVE25519_KEY_LEN);
@@ -319,8 +332,10 @@ int stcp_kernel_aes256_gcm_encrypt(
 		return -EOVERFLOW;
 #endif
 	rc = stcp_gcm_prepare(&prepared, key, 32, STCP_AEAD_TAG_LEN);
-	if (rc)
+	if (rc) {
+		memzero_explicit(&prepared, sizeof(prepared));
 		return rc;
+	}
 	stcp_aes_gcm_nonce(iv, nonce);
 #if STCP_NEW_AES_GCM
 	aes_gcm_encrypt(out, plain, plain_len, out + plain_len,
@@ -355,8 +370,10 @@ int stcp_kernel_aes256_gcm_decrypt(
 		return -EOVERFLOW;
 #endif
 	rc = stcp_gcm_prepare(&prepared, key, 32, STCP_AEAD_TAG_LEN);
-	if (rc)
+	if (rc) {
+		memzero_explicit(&prepared, sizeof(prepared));
 		return rc;
+	}
 	stcp_aes_gcm_nonce(iv, nonce);
 #if STCP_NEW_AES_GCM
 	rc = aes_gcm_decrypt(out, cipher, plain_len, cipher + plain_len,

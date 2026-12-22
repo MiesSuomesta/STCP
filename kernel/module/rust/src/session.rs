@@ -429,8 +429,8 @@ pub fn connect(
     // Do not also enqueue a registry child: kernel_accept() can finish before
     // Rust connect() publishes that child, leaving two independent accept queues.
     // Keep the registry path only for carrierless in-memory connections.
-    let carrier_backed_tcp = ctx.proto == 253 && ctx.inner.lock().carrier != 0;
-    if ctx.proto == 254 || carrier_backed_tcp {
+    let carrier_backed_tcp = ctx.transport == crate::state::Transport::Tcp && ctx.inner.lock().carrier != 0;
+    if ctx.transport == crate::state::Transport::Udp || carrier_backed_tcp {
         let mut inner = ctx.inner.lock();
 
         inner.peer = Some(target);
@@ -532,7 +532,7 @@ pub fn connect(
     };
 
     let child_ctx = StcpContext::connected_child(
-        ctx.proto,
+        ctx.transport,
         target,
         client_local,
         shared.clone(),
@@ -617,10 +617,7 @@ pub fn start_handshake(ctx: &StcpContext) -> Result<(), StcpError> {
 
     {
         let mut inner = ctx.inner.lock();
-        if inner.state == SocketState::Handshake &&
-            inner.handshake_phase == crate::state::HandshakePhase::Initialized {
-            inner.handshake_phase = crate::state::HandshakePhase::KeyExchange;
-        }
+        inner.handshake_started();
     }
     let result = send_public_key(ctx);
     crate::carrier::debug_event(309, ctx, result.is_ok() as usize, 0);
@@ -785,7 +782,7 @@ fn process_handshake_frames(ctx: &StcpContext) -> Result<(), StcpError> {
 fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
     let (shared,side)=connection_for_handshake(ctx)?; let queue=incoming_queue(&shared,side);
     let mut received_key:Option<[u8;PUBLIC_KEY_WIRE_LEN]>=None; let mut received_done=false;
-    let udp = ctx.proto == 254;
+    let udp = ctx.transport == crate::state::Transport::Udp;
     loop {
         // STCP_HANDSHAKE_DONE_BEFORE_KEY
         // RX can derive keys and send Done before accept emits our PublicKey.
@@ -851,13 +848,6 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
         _ => { crate::carrier::debug_event(9113,ctx,frame.header.packet_type as usize,frame.payload.len()); return Err(StcpError::Protocol); }
     }}
     if let Some(key)=received_key {
-        {
-            let mut inner = ctx.inner.lock();
-            if inner.state != SocketState::Handshake {
-                return Err(StcpError::InvalidState);
-            }
-            inner.handshake_phase = crate::state::HandshakePhase::KeyDerivation;
-        }
         /*
          * Do not hold ctx.inner's busy-spin lock across X25519/KDF.
          *
@@ -870,8 +860,13 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
          * derived context under a short lock.
          */
         let (role, mut crypto) = {
-            let inner = ctx.inner.lock();
-            (inner.role, inner.crypto.clone())
+            let mut inner = ctx.inner.lock();
+            if !inner.handshake_begin_derivation() {
+                return Err(StcpError::InvalidState);
+            }
+            let role = inner.role;
+            let crypto = inner.crypto.take_handshake_crypto()?;
+            (role, crypto)
         };
 
         // A cryptographic failure is fatal; never retry this handshake.
@@ -879,17 +874,23 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
             return Err(StcpError::Protocol);
         }
 
-        {
+        let install_result = {
             let mut inner = ctx.inner.lock();
-            // Crypto was derived outside the spinlock. Never publish keys to
-            // a socket that closed, failed, or already installed its keys.
-            if inner.state != SocketState::Handshake || inner.crypto.ready()
-                || inner.crypto.public_key() != crypto.public_key() {
-                return Err(StcpError::Protocol);
+
+            // Publish only to a valid handshake context.
+            match inner.handshake_install_crypto(crypto) {
+                Ok(()) => {
+                    inner.handshake_peer_key = Some(key);
+                    Ok(())
+                }
+                Err(rejected) => Err(rejected),
             }
-            inner.crypto = crypto;
-            inner.handshake_peer_key = Some(key);
-            inner.handshake_phase = crate::state::HandshakePhase::DoneExchange;
+        };
+
+        // The socket spinlock has been released.
+        if let Err(rejected) = install_result {
+            drop(rejected);
+            return Err(StcpError::Protocol);
         }
 
         let done=encode_frame(PacketType::HandshakeDone,connection_id(ctx),&[])?;
@@ -899,7 +900,7 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
         let mut inner = ctx.inner.lock();
 
         if received_done {
-            inner.peer_handshake_done = true;
+            inner.handshake_note_peer_done();
             crate::carrier::debug_event(251, ctx, 1, 0);
         }
 
@@ -916,9 +917,7 @@ fn process_handshake_frames_locked(ctx: &StcpContext) -> Result<(), StcpError> {
          * frame or left unprocessed until both userspace peers timed out.
          */
         if inner.crypto.ready() && inner.peer_handshake_done {
-            if inner.state == SocketState::Handshake {
-                inner.handshake_phase = crate::state::HandshakePhase::Ready;
-                inner.state = SocketState::Ready;
+            if inner.handshake_try_ready() {
                 crate::carrier::debug_event(252, ctx, 1, 0);
             }
         } else {
@@ -943,7 +942,7 @@ pub fn create_external_tcp_child(
     debug_event(333, listener, 0, 0);
     let (backlog, queued) = {
         let inner = listener.inner.lock();
-        if inner.state != SocketState::Listening || listener.proto == 254 {
+        if inner.state != SocketState::Listening || listener.transport == crate::state::Transport::Udp {
             return Err(StcpError::InvalidState);
         }
         (inner.backlog, inner.accept_queue.len())
@@ -955,7 +954,7 @@ pub fn create_external_tcp_child(
 
     let shared = crate::state::SharedConnection::try_new(Connection::new())?;
     let child = StcpContext::connected_child(
-        listener.proto,
+        listener.transport,
         Address { addr: local_addr, port: local_port },
         Address { addr: peer_addr, port: peer_port },
         shared,
@@ -1029,7 +1028,7 @@ pub fn auto_snapshot(ctx: &StcpContext) -> crate::state::AutoStats {
 
 #[inline]
 fn frame_payload_len(ctx: &StcpContext) -> usize {
-    if ctx.proto == 254 {
+    if ctx.transport == crate::state::Transport::Udp {
         STCP_UDP_FRAME_PAYLOAD_LEN
     } else {
         STCP_STREAM_FRAME_PAYLOAD_LEN
@@ -1487,6 +1486,15 @@ fn fill_application_buffer_locked(ctx: &StcpContext) -> Result<(), StcpError> {
                 if buffered.header.sequence < expected {
                     {
                         let mut inner = ctx.inner.lock();
+
+                        if (inner.state != SocketState::Ready &&
+                            inner.state != SocketState::Closed) ||
+                           inner.peer_eof ||
+                           !inner.crypto.ready() ||
+                           buffered.header.connection_id != inner.connection_id {
+                            continue;
+                        }
+
                         inner.stats.duplicate_frames =
                             inner.stats.duplicate_frames.saturating_add(1);
                     }
@@ -1495,11 +1503,6 @@ fn fill_application_buffer_locked(ctx: &StcpContext) -> Result<(), StcpError> {
                 }
 
                 if buffered.header.sequence > expected {
-                    {
-                        let mut inner = ctx.inner.lock();
-                        inner.stats.reordered_frames =
-                            inner.stats.reordered_frames.saturating_add(1);
-                    }
                     buffer_out_of_order_frame(ctx, buffered)?;
                     continue;
                 }
@@ -1570,13 +1573,33 @@ fn authenticate_data_frame(ctx: &StcpContext, mut frame: WireFrame) -> Option<Bu
     }
     let crypto = {
         let inner = ctx.inner.lock();
-        if frame.header.connection_id != inner.connection_id { return None; }
+        if (inner.state != SocketState::Ready &&
+            inner.state != SocketState::Closed) ||
+           inner.peer_eof ||
+           !inner.crypto.ready() ||
+           frame.header.connection_id != inner.connection_id {
+            return None;
+        }
         inner.crypto.data_snapshot().ok()?
     };
     let nonce = u64::from_be_bytes(frame.payload[..NONCE_LEN].try_into().ok()?);
     let plaintext_len = crypto.decrypt_in_place(
         nonce, &frame.header.encode(), &mut frame.payload[NONCE_LEN..],
     ).ok()?;
+    // Release the operation's prepared-key reference outside
+    // the session lock, then revalidate the receive lifecycle.
+    drop(crypto);
+    {
+        let inner = ctx.inner.lock();
+        if (inner.state != SocketState::Ready &&
+            inner.state != SocketState::Closed) ||
+           inner.peer_eof ||
+           !inner.crypto.ready() ||
+           frame.header.connection_id != inner.connection_id {
+            return None;
+        }
+    }
+
     frame.payload.truncate(NONCE_LEN + plaintext_len);
     Some(BufferedFrame { header: frame.header, nonce, payload: frame.payload })
 }
@@ -1586,6 +1609,17 @@ fn buffer_out_of_order_frame(
     frame: BufferedFrame,
 ) -> Result<(), StcpError> {
     let mut inner = ctx.inner.lock();
+
+    if (inner.state != SocketState::Ready &&
+        inner.state != SocketState::Closed) ||
+       inner.peer_eof ||
+       !inner.crypto.ready() ||
+       frame.header.connection_id != inner.connection_id {
+        return Ok(());
+    }
+
+    inner.stats.reordered_frames =
+        inner.stats.reordered_frames.saturating_add(1);
 
     if inner
         .out_of_order_frames
@@ -1630,6 +1664,14 @@ fn take_next_buffered_frame(
     ctx: &StcpContext,
 ) -> Option<BufferedFrame> {
     let mut inner = ctx.inner.lock();
+
+    if (inner.state != SocketState::Ready &&
+        inner.state != SocketState::Closed) ||
+       inner.peer_eof ||
+       !inner.crypto.ready() {
+        return None;
+    }
+
     let expected = inner.expected_rx_sequence;
 
     let position = inner
@@ -1662,6 +1704,15 @@ fn process_in_order_frame_impl(
     // plaintext authenticated by authenticate_data_frame, including after reorder.
     {
         let inner = ctx.inner.lock();
+
+        if (inner.state != SocketState::Ready &&
+            inner.state != SocketState::Closed) ||
+           inner.peer_eof ||
+           !inner.crypto.ready() ||
+           frame.header.connection_id != inner.connection_id {
+            return Ok(false);
+        }
+
         if frame.header.sequence != inner.expected_rx_sequence ||
            frame.nonce != inner.expected_rx_nonce {
             return Err(StcpError::Protocol);
@@ -1708,6 +1759,15 @@ fn process_in_order_frame_impl(
 
     let became_readable = {
         let mut inner = ctx.inner.lock();
+
+        if (inner.state != SocketState::Ready &&
+            inner.state != SocketState::Closed) ||
+           inner.peer_eof ||
+           !inner.crypto.ready() ||
+           frame.header.connection_id != inner.connection_id {
+            return Ok(false);
+        }
+
         if frame.header.sequence != inner.expected_rx_sequence ||
            frame.nonce != inner.expected_rx_nonce
         {
@@ -1716,13 +1776,12 @@ fn process_in_order_frame_impl(
         }
 
         let publish_capacity = decompressed.as_ref().map(|v| v.capacity()).unwrap_or(frame.payload.capacity());
-        if ctx.proto == 254 && inner.rx_message_ready &&
+        if ctx.transport == crate::state::Transport::Udp && inner.rx_message_ready &&
            publish_capacity > inner.rx_app_data.owned_capacity_room(RX_APP_BUDGET, RX_CHUNK_LIMIT) {
             return Err(StcpError::Again);
         }
         let next_rx_nonce = inner.expected_rx_nonce.checked_add(1).ok_or(StcpError::Crypto)?;
         let next_rx_sequence = inner.expected_rx_sequence.checked_add(1).ok_or(StcpError::Protocol)?;
-        if inner.state != SocketState::Ready && inner.state != SocketState::Closed { return Err(StcpError::Closed); }
         let was_readable = inner.rx_message_ready;
         let publish_result = if let Some(data) = decompressed {
             inner.rx_app_data.push_vec_from_bounded(data, 0, RX_APP_BUDGET, RX_CHUNK_LIMIT)
@@ -1755,10 +1814,10 @@ fn process_in_order_frame_impl(
          * receiver before recv() could drain it, which exhausted the Zephyr
          * heap and surfaced as carrier_receive() == -ENOMEM.
          *
-         * Protocol 254 is the datagram/message transport and must preserve
+         * UDP is the datagram/message transport and must preserve
          * its message boundary semantics.
          */
-        if ctx.proto == 254 {
+        if ctx.transport == crate::state::Transport::Udp {
             if packet_type == PacketType::DataChunkEnd {
                 inner.rx_message_ready = true;
             }
@@ -1878,6 +1937,12 @@ fn queue_ack(
     let mut sequence = sequence;
     let should_send = {
         let mut inner = ctx.inner.lock();
+
+        if (inner.state != SocketState::Ready &&
+            inner.state != SocketState::Closed) ||
+           !inner.crypto.ready() {
+            return Ok(());
+        }
 
         // DUPLICATE_ACK_RECOVERY_FIX: retransmit the latest cumulative ACK.
         if let Some(acknowledged) = inner.last_ack_sent {
@@ -2100,7 +2165,7 @@ fn check_rx_deadline(ctx: &StcpContext) -> Result<(), StcpError> {
         let bytes = inner.connection.as_ref().map(|e|
             incoming_queue(&e.shared, e.side).lock().len()).unwrap_or(0);
         inner.rx_partial.refresh(now, bytes);
-        inner.rx_partial.expired(now, ctx.proto == 253)
+        inner.rx_partial.expired(now, ctx.transport == crate::state::Transport::Tcp)
     };
     if let Some((reason, age_ms)) = expired {
         crate::carrier::debug_event(9112, ctx, reason, age_ms);
@@ -2111,7 +2176,7 @@ fn check_rx_deadline(ctx: &StcpContext) -> Result<(), StcpError> {
 }
 
 fn pause_for_tcp_frame(ctx: &StcpContext, header: &Header) -> bool {
-    if ctx.proto != 253 || !matches!(header.packet_type, PacketType::DataChunk | PacketType::DataChunkEnd) { return false; }
+    if ctx.transport != crate::state::Transport::Tcp || !matches!(header.packet_type, PacketType::DataChunk | PacketType::DataChunkEnd) { return false; }
     let mut inner = ctx.inner.lock();
     let retained = inner.rx_app_data.retained_bytes();
     if inner.rx_paused && retained > RX_APP_BUDGET / 2 { return true; }
@@ -2136,7 +2201,7 @@ pub(crate) fn rx_allowance(ctx: &StcpContext, maximum: usize) -> Result<usize, S
     }
     let mut inner = ctx.inner.lock();
     if inner.state == SocketState::Error || inner.state == SocketState::Closed { return Err(if inner.rx_terminal_errno != 0 { StcpError::Kernel(inner.rx_terminal_errno) } else { StcpError::Closed }); }
-    if ctx.proto != 253 { return Ok(maximum); }
+    if ctx.transport != crate::state::Transport::Tcp { return Ok(maximum); }
     let used = inner.rx_app_data.retained_bytes();
     if inner.rx_paused && used > RX_APP_BUDGET / 2 { return Ok(0); }
     inner.rx_paused = false;
@@ -2157,10 +2222,7 @@ fn fail_rx_error(ctx: &StcpContext, error: i32) {
     let mut first_error = false;
     let (owner, endpoint, detached_keys) = {
         let mut inner = ctx.inner.lock();
-        if inner.state == SocketState::Handshake {
-            inner.handshake_phase = crate::state::HandshakePhase::Failed;
-        }
-        inner.state = SocketState::Error;
+        inner.handshake_fail();
         let detached_keys = inner.crypto.detach_prepared();
         // Stop using this connection's secrets immediately. Any detached
         // crypto snapshots remain a separate ownership concern for audit.
@@ -2423,32 +2485,41 @@ fn is_ready(ctx: &StcpContext) -> bool {
 pub fn shutdown(
     ctx: &StcpContext,
     _how: i32,
-) {
+) -> Result<(), StcpError> {
     let connection = {
         let mut inner = ctx.inner.lock();
 
         if inner.state == SocketState::Closed {
-            return;
+            return Ok(());
         }
 
+        // An allocated connection is not necessarily an authenticated session.
+        // A terminal peer or incomplete handshake needs local teardown only.
+        let notify_peer = inner.state == SocketState::Ready && !inner.peer_eof;
         inner.state = SocketState::Closed;
 
         inner.connection
             .as_ref()
             .map(|endpoint| {
-                (endpoint.shared.clone(), endpoint.side)
+                (endpoint.shared.clone(), endpoint.side, notify_peer)
             })
     };
 
-    if let Some((shared, side)) = connection {
-        let acknowledgment = ctx.inner.lock().last_rx_sequence.unwrap_or(0);
-        if let Ok(close_frame) = authenticated_control_frame(ctx, PacketType::Close, 0, acknowledgment) {
-            let _ = send_frame(ctx, &shared, side, &close_frame, 0);
-        }
+    if let Some((shared, side, notify_peer)) = connection {
+        let result = if notify_peer {
+            let acknowledgment = ctx.inner.lock().last_rx_sequence.unwrap_or(0);
+            authenticated_control_frame(ctx, PacketType::Close, 0, acknowledgment)
+                .and_then(|close_frame| send_frame(ctx, &shared, side, &close_frame, 0))
+        } else {
+            Ok(())
+        };
 
         shared.close(side);
         wake_recv(shared.peer_owner(side));
+        return result;
     }
+
+    Ok(())
 }
 
 fn unregister_listener(ctx: &StcpContext) {

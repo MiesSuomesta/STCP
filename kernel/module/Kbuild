@@ -1,0 +1,34 @@
+obj-m += stcp.o
+
+stcp-y := \
+  src/rust_core.o       \
+  src/panic.o           \
+  src/rust_alloc.o      \
+  src/stcp_carrier.o    \
+  src/stcp_crypto.o     \
+  src/stcp_memory.o     \
+  src/stcp_module.o     \
+  src/stcp_ops.o        \
+  src/stcp_proto.o      \
+  src/stcp_rust_ffi.o   \
+  src/stcp_users.o
+
+ccflags-y += -I$(src)/include
+
+ifeq ($(STCP_HAVE_SOCKADDR_UNSIZED),1)
+ccflags-y += -DSTCP_HAVE_SOCKADDR_UNSIZED=1
+endif
+
+ifeq ($(STCP_HAVE_BIND_SOCKADDR_UNSIZED),1)
+ccflags-y += -DSTCP_HAVE_BIND_SOCKADDR_UNSIZED=1
+endif
+
+ifeq ($(STCP_HAVE_PROC_SHOW),1)
+ccflags-y += -DSTCP_HAVE_PROC_SHOW=1
+endif
+
+# Experimental, build-only. The module init refuses activation.
+ifeq ($(STCP_QUANTUM_CORE),1)
+stcp-y += src/stcp_quantum_aead.o
+ccflags-y += -DSTCP_QUANTUM_CORE_BUILD_ONLY=1
+endif

@@ -1,0 +1,20 @@
+# STCP Quantum: minimal offline/no_std manifest.
+# Upstream: ed25519-compact 2.4.2.
+# Original registry manifest retained as Cargo.toml.orig.
+
+[package]
+name = "ed25519-compact"
+version = "2.4.2"
+edition = "2018"
+license = "MIT"
+description = "Vendored Ed25519 implementation"
+
+[lib]
+name = "ed25519_compact"
+path = "src/lib.rs"
+
+[features]
+default = []
+std = []
+opt_size = []
+self-verify = []

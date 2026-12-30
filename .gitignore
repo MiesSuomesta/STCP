@@ -1,0 +1,16 @@
+# Local build products
+target/
+build/
+build-*/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.ko
+*.mod
+*.mod.c
+*.cmd
+Module.symvers
+modules.order
+.env
+.venv/
